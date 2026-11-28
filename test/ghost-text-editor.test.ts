@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { GhostTextEditor } from "../src/editor/ghost-text-editor.ts";
+import { GhostController } from "../src/completion/controller.ts";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type {
   CompletionController,
@@ -41,10 +42,9 @@ class FakeController implements CompletionController {
     this.dismissed = true;
   }
 }
-function setup() {
+function setup(controller: CompletionController = new FakeController()) {
   const keys = new KeybindingsManager();
   setKeybindings(keys);
-  const controller = new FakeController();
   // Extra arguments become part of the implementation after this red gate.
   const terminal = new ProcessTerminal();
   terminal.write = () => {};
@@ -59,7 +59,7 @@ function setup() {
     "test",
   );
   editor.focused = true;
-  return { editor, controller, keys };
+  return { editor, keys };
 }
 test("real CustomEditor render is pure and Enter excludes ghost", () => {
   const { editor } = setup();
@@ -98,6 +98,52 @@ for (const key of ["\t", "\x1b[C"])
     editor.handleInput(undoInput[undo]);
     assert.equal(editor.getText(), "hel");
   });
+test("Unicode suffixes render and accept only when they fit", () => {
+  for (const [prefix, suffix, key] of [
+    ["пам", "’ятати", "\t"],
+    ["don", "’t", "\x1b[C"],
+    ["isn", "'t", "\t"],
+    ["caf", "e\u0301", "\x1b[C"],
+  ]) {
+    const accepted: string[] = [];
+    const controller = new GhostController(
+      {
+        fastComplete: (_before, current) =>
+          current === prefix ? { suffix, confidence: 1 } : undefined,
+        async ready() {},
+        async complete() {
+          return null;
+        },
+        async observe() {},
+        async feedback(_before, _prefix, value, didAccept) {
+          if (didAccept) accepted.push(value);
+        },
+        async persist() {},
+        async close() {},
+      },
+      () => {},
+    );
+    const { editor } = setup(controller);
+    editor.setText(prefix);
+    const width = visibleWidth(prefix + suffix) + 3;
+    const decoration = "\x1b[2m" + suffix + "\x1b[22m";
+    const rows = editor.render(width);
+    assert.ok(rows.some((row) => row.includes(decoration)), prefix + suffix);
+    assert.ok(rows.every((row) => visibleWidth(row) === width));
+    assert.equal(editor.getText(), prefix);
+
+    const narrow = editor.render(visibleWidth(prefix) + 1);
+    assert.ok(narrow.every((row) => !row.includes(decoration)));
+    editor.handleInput("\x1b[C");
+    assert.equal(editor.getText(), prefix);
+    assert.deepEqual(accepted, []);
+
+    editor.render(width);
+    editor.handleInput(key);
+    assert.equal(editor.getText(), prefix + suffix);
+    assert.deepEqual(accepted, [suffix]);
+  }
+});
 test("Escape dismisses once then delegates", () => {
   const { editor } = setup();
   let escaped = 0;

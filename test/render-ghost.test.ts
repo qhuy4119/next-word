@@ -15,3 +15,23 @@ test("decorates the cursor row without changing width or marker", () => {
   assert.equal(rendered[0].split(CURSOR_MARKER).length, 2);
   assert.deepEqual(renderGhost([row], 10, "toolong"), [row]);
 });
+
+test("unsafe suffixes never enter the terminal row", () => {
+  const row = `hel${CURSOR_MARKER}${renderFakeCursor(" ")}      `;
+  for (const suffix of [
+    "",
+    "a b",
+    "x1",
+    "a\n",
+    "a\x07",
+    "\x1b[31m",
+    "a\x9b0m",
+    "a\u202e",
+  ]) {
+    assert.deepEqual(
+      renderGhost([row], 10, suffix),
+      [row],
+      JSON.stringify(suffix),
+    );
+  }
+});

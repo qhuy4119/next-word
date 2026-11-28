@@ -5,13 +5,14 @@ import type {
   CompletionController,
   Suggestion,
 } from "./types.ts";
+import { isSafeSuffix } from "./suffix.ts";
 
 const validSuffix = (result: Suggestion | null | undefined): string | null =>
   result &&
   Number.isFinite(result.confidence) &&
   result.confidence >= 0.15 &&
   result.suffix.length <= 128 &&
-  /^[\p{L}\p{M}'’]+$/u.test(result.suffix)
+  isSafeSuffix(result.suffix)
     ? result.suffix
     : null;
 

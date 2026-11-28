@@ -3,6 +3,7 @@ import {
   renderFakeCursor,
   visibleWidth,
 } from "@earendil-works/pi-tui";
+import { isSafeSuffix } from "../completion/suffix.ts";
 
 /** Decorate blank padding only. Keep the public host cursor tokens intact. */
 export function renderGhost(
@@ -11,7 +12,7 @@ export function renderGhost(
   suffix: string,
 ): string[] {
   const result = [...rows];
-  if (!/^[\p{L}\p{M}']+$/u.test(suffix)) return result;
+  if (!isSafeSuffix(suffix)) return result;
   const token = CURSOR_MARKER + renderFakeCursor(" ");
   if (rows.join("").split(CURSOR_MARKER).length !== 2) return result;
   const index = rows.findIndex((row) => row.includes(token));
