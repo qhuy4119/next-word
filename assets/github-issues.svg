@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="86" viewBox="0 0 180 86">
+  <title>GitHub Issues for pi-autocomplete</title>
+  <rect x="0.5" y="0.5" width="179" height="85" rx="11" fill="#17242D" stroke="#50667A"/>
+  <path d="M73 25h34a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H87l-10 8v-8h-4a5 5 0 0 1-5-5V30a5 5 0 0 1 5-5Z"
+        fill="none" stroke="#77BEDC" stroke-width="2.8" stroke-linejoin="round"/>
+  <path d="M90 33v8" stroke="#F09082" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="90" cy="47" r="1.8" fill="#F1BE58"/>
+</svg>
