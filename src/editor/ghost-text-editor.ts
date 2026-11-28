@@ -9,7 +9,11 @@ import {
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import type { CompletionController, Snapshot } from "../completion/types.ts";
+import type {
+  CompletionController,
+  Query,
+  Snapshot,
+} from "../completion/types.ts";
 import { renderGhost } from "./render-ghost.ts";
 import { queryFor } from "../completion/query.ts";
 
@@ -18,6 +22,14 @@ export class GhostTextEditor extends CustomEditor {
   private ghostKeys: KeybindingsManager;
   private session: string;
   private pasting = false;
+  private prepared:
+    | {
+        lines: string[];
+        snapshot: Snapshot;
+        eligible: boolean;
+        query: Query | undefined;
+      }
+    | undefined;
   private painted: { snapshot: Snapshot; suffix: string } | undefined;
 
   constructor(
@@ -33,37 +45,39 @@ export class GhostTextEditor extends CustomEditor {
     this.ghostKeys = keys;
     this.session = session;
   }
-  private snapshot(): Snapshot {
-    return { text: this.getText(), ...this.getCursor(), session: this.session };
-  }
-  private reconcile(): { snapshot: Snapshot; lines: string[] } | undefined {
+  private reconcile(): Snapshot | undefined {
     if (!this.ghostController) return;
     const lines = this.getLines();
-    const editorText = lines.join("\n");
     const { line, col } = this.getCursor();
-    const snapshot = { text: editorText, line, col, session: this.session };
-    this.ghostController.update(
-      snapshot,
-      this.eligible(lines, snapshot)
-        ? queryFor(lines, snapshot.line, snapshot.col, editorText)
-        : undefined,
-    );
-    return { snapshot, lines };
-  }
-  private eligible(
-    lines = this.getLines(),
-    cursor = this.getCursor(),
-  ): boolean {
-    const { line, col } = cursor;
-    const text = lines[line] ?? "";
-    return (
-      this.focused &&
-      !this.pasting &&
-      col === text.length &&
-      !this.isShowingAutocomplete() &&
-      !text.trimStart().startsWith("/") &&
-      !/[\\/@_:{}\[\]<>=]/.test(text.split(/\s/).at(-1) ?? "")
-    );
+    const eligible =
+      this.focused && !this.pasting && !this.isShowingAutocomplete();
+    const previous = this.prepared;
+    let state = previous;
+    const sameLines =
+      previous?.lines.length === lines.length &&
+      lines.every((text, index) => text === previous.lines[index]);
+    if (
+      !state ||
+      !sameLines ||
+      state.snapshot.line !== line ||
+      state.snapshot.col !== col ||
+      state.snapshot.session !== this.session ||
+      state.eligible !== eligible
+    ) {
+      const text = sameLines && state ? state.snapshot.text : lines.join("\n");
+      const snapshot = { text, line, col, session: this.session };
+      const activeLine = lines[line] ?? "";
+      const query =
+        eligible &&
+        col === activeLine.length &&
+        !activeLine.trimStart().startsWith("/") &&
+        !/[\\/@_:{}\[\]<>=]/.test(activeLine.split(/\s/).at(-1) ?? "")
+          ? queryFor(lines, line, col, text)
+          : undefined;
+      this.prepared = state = { lines, snapshot, eligible, query };
+    }
+    this.ghostController.update(state.snapshot, state.query);
+    return state.query ? state.snapshot : undefined;
   }
   override render(width: number): string[] {
     // Pi 1.3.0 wordWrapLine recurses indefinitely for a two-cell grapheme
@@ -73,10 +87,9 @@ export class GhostTextEditor extends CustomEditor {
       return [" ".repeat(Math.max(0, width))];
     }
     const rows = super.render(width);
-    const state = this.reconcile();
+    const snapshot = this.reconcile();
     this.painted = undefined;
-    if (!state || !this.eligible(state.lines, state.snapshot)) return rows;
-    const { snapshot } = state;
+    if (!snapshot) return rows;
     const suffix = this.ghostController.visible(snapshot);
     if (!suffix) return rows;
     const decorated = renderGhost(rows, width, suffix);
@@ -112,32 +125,31 @@ export class GhostTextEditor extends CustomEditor {
         super.handleInput(data);
         return;
       }
-      const snapshot = this.snapshot();
       const painted = this.painted;
-      const visible =
-        this.eligible() &&
-        painted !== undefined &&
-        painted.snapshot.text === snapshot.text &&
-        painted.snapshot.line === snapshot.line &&
-        painted.snapshot.col === snapshot.col &&
-        painted.snapshot.session === snapshot.session &&
-        this.ghostController.visible(snapshot) === painted.suffix;
-      if (visible && this.ghostKeys.matches(data, "app.interrupt")) {
-        this.ghostController.dismiss(snapshot);
-        this.painted = undefined;
-        this.tui.requestRender();
-        return;
-      }
-      const kb = getKeybindings();
-      if (
-        visible &&
-        (kb.matches(data, "tui.input.tab") ||
-          kb.matches(data, "tui.editor.cursorRight"))
-      ) {
-        this.ghostController.accepted(snapshot);
-        this.insertTextAtCursor(painted!.suffix);
-        this.painted = undefined;
-        return;
+      if (painted) {
+        const dismiss = this.ghostKeys.matches(data, "app.interrupt");
+        const kb = getKeybindings();
+        if (
+          dismiss ||
+          kb.matches(data, "tui.input.tab") ||
+          kb.matches(data, "tui.editor.cursorRight")
+        ) {
+          const snapshot = this.reconcile();
+          if (
+            snapshot === painted.snapshot &&
+            this.ghostController.visible(snapshot) === painted.suffix
+          ) {
+            this.painted = undefined;
+            if (dismiss) {
+              this.ghostController.dismiss(snapshot);
+              this.tui.requestRender();
+            } else {
+              this.ghostController.accepted(snapshot);
+              this.insertTextAtCursor(painted.suffix);
+            }
+            return;
+          }
+        }
       }
       super.handleInput(data);
     } finally {

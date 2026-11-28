@@ -201,6 +201,12 @@ npm run check
 
 Native development additionally requires Rust.
 
+Run `node scripts/benchmark-editor.mjs` to measure repeated renders and typing
+in Pi's editor using the bundled dictionary and a stub model. Run it with
+`--counts` to count query computations, full dictionary lookups, and model
+calls separately. To compare revisions, run the same script in both checkouts
+with the same Node and Pi versions.
+
 Release and packaging details are documented in [`docs/releasing.md`](docs/releasing.md).
 
 ## 🙏 Credits

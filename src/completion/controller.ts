@@ -29,15 +29,19 @@ export class GhostController implements CompletionController {
   private predictor: Predictor;
   private onUpdate: () => void;
   private onError: (error: unknown) => void;
+  private session: string | undefined;
   private current: Request | undefined;
-  private active = false;
+  private currentFast: string | null = null;
+  private inflight: Request | undefined;
   private queued: Request | undefined;
   private generation = 0;
   private disposed = false;
   private failed = false;
   private dismissed: string | undefined;
   private cache = new Map<string, string | null>();
-  private shown: { request: Request; word: string; suffix: string } | undefined;
+  private shown:
+    | { request: Request; word: string; suffix: string; dictionary?: Request }
+    | undefined;
 
   constructor(
     predictor: Predictor,
@@ -51,14 +55,16 @@ export class GhostController implements CompletionController {
 
   update(snapshot: Snapshot, query: Query | undefined): void {
     if (this.disposed || this.failed) return;
-    if (this.current && this.current.snapshot.session !== snapshot.session)
+    if (this.session !== undefined && this.session !== snapshot.session)
       this.reset();
+    this.session = snapshot.session;
     if (
       this.shown &&
       (this.shown.request.query.before !== query?.before ||
         !this.shown.word.startsWith(query?.prefix ?? "\0"))
     )
       this.report(false);
+    this.currentFast = null;
     if (!query) {
       this.current = undefined;
       this.queued = undefined;
@@ -75,32 +81,28 @@ export class GhostController implements CompletionController {
       this.queued = undefined;
       return;
     }
-    const fast = validSuffix(
+    this.currentFast = validSuffix(
       this.predictor.fastComplete?.(query.before, query.prefix),
     );
-    if (fast) {
-      this.cache.set(snapshotKey, fast);
-      if (this.cache.size > 256)
-        this.cache.delete(this.cache.keys().next().value!);
+    if (this.currentFast || this.cache.has(snapshotKey)) {
       this.queued = undefined;
       return;
     }
-    if (this.cache.has(snapshotKey)) {
-      this.queued = undefined;
-      return;
-    }
-    if (this.active) {
-      this.queued = this.inflightKey !== snapshotKey ? this.current : undefined;
+    if (this.inflight) {
+      this.queued =
+        this.inflight.key !== snapshotKey ||
+        this.inflight.generation !== this.generation
+          ? this.current
+          : undefined;
     } else this.run(this.current);
   }
 
-  private inflightKey: string | undefined;
-
   private run(request: Request): void {
-    this.active = true;
-    this.inflightKey = request.key;
-    void this.predictor
-      .complete(request.query.before, request.query.prefix)
+    this.inflight = request;
+    const { before, prefix } = request.query;
+    const complete = this.predictor.completeFallback ?? this.predictor.complete;
+    void complete
+      .call(this.predictor, before, prefix)
       .then((result) => {
         if (
           this.disposed ||
@@ -109,7 +111,11 @@ export class GhostController implements CompletionController {
         )
           return;
         // A local answer may have arrived while this model request was running.
-        if (this.cache.has(request.key)) return;
+        if (
+          this.cache.has(request.key) ||
+          (this.current?.key === request.key && this.currentFast)
+        )
+          return;
         const suffix = validSuffix(result);
         this.cache.set(request.key, suffix);
         if (this.cache.size > 256)
@@ -118,8 +124,7 @@ export class GhostController implements CompletionController {
       })
       .catch((error) => this.failure(error, request.generation))
       .finally(() => {
-        this.active = false;
-        this.inflightKey = undefined;
+        this.inflight = undefined;
         const queued = this.queued;
         this.queued = undefined;
         if (
@@ -129,8 +134,10 @@ export class GhostController implements CompletionController {
           queued.generation === this.generation &&
           queued.key !== this.dismissed &&
           this.current?.key === queued.key
-        )
-          this.run(queued);
+        ) {
+          this.update(queued.snapshot, queued.query);
+          if (this.currentFast) this.onUpdate();
+        }
       });
   }
 
@@ -140,17 +147,36 @@ export class GhostController implements CompletionController {
     if (this.current.key !== snapshotKey || snapshotKey === this.dismissed)
       return null;
     const query = this.current.query;
-    const projected =
-      this.shown?.request.query.before === query.before &&
-      this.shown.word.startsWith(query.prefix)
-        ? this.shown.word.slice(query.prefix.length)
-        : null;
-    const suffix = this.cache.get(snapshotKey) ?? projected;
+    let suffix = this.currentFast ?? this.cache.get(snapshotKey);
+    let dictionary = this.currentFast ? this.current : undefined;
+    const shown = this.shown;
+    if (
+      !suffix &&
+      shown?.request.query.before === query.before &&
+      shown.word.startsWith(query.prefix)
+    ) {
+      const source = shown.dictionary;
+      // A projected local suggestion must still be supported by the dictionary.
+      const fast =
+        source && source.key !== snapshotKey
+          ? validSuffix(
+              this.predictor.fastComplete?.(
+                source.query.before,
+                source.query.prefix,
+              ),
+            )
+          : null;
+      if (!source || (fast && source.query.prefix + fast === shown.word)) {
+        suffix = shown.word.slice(query.prefix.length);
+        dictionary = source;
+      }
+    }
     if (suffix)
       this.shown = {
         request: this.current,
         word: query.prefix + suffix,
         suffix,
+        dictionary,
       };
     return suffix || null;
   }
@@ -197,7 +223,9 @@ export class GhostController implements CompletionController {
   reset(): void {
     this.generation++;
     this.cache.clear();
+    this.session = undefined;
     this.current = undefined;
+    this.currentFast = null;
     this.queued = undefined;
     this.shown = undefined;
     this.dismissed = undefined;

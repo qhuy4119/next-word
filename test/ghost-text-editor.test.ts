@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
 import {
   CURSOR_MARKER,
   ProcessTerminal,
@@ -11,11 +15,16 @@ import {
 } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { GhostTextEditor } from "../src/editor/ghost-text-editor.ts";
-import { GhostController } from "../src/completion/controller.ts";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
+import { GhostController } from "../src/completion/controller.ts";
+import { HybridPredictor } from "../src/completion/hybrid-predictor.ts";
+import { PersonalDictionaryStore } from "../src/dictionary/store.ts";
 import type {
   CompletionController,
+  Predictor,
+  Query,
   Snapshot,
+  Suggestion,
 } from "../src/completion/types.ts";
 
 const identity = (s: string) => s;
@@ -31,7 +40,10 @@ const theme = {
 };
 class FakeController implements CompletionController {
   dismissed = false;
-  update() {}
+  query: Query | undefined;
+  update(_snapshot: Snapshot, query: Query | undefined) {
+    this.query = query;
+  }
   visible(s: Snapshot) {
     return !this.dismissed && s.text.endsWith("hel") ? "lo" : null;
   }
@@ -61,6 +73,136 @@ function setup(controller: CompletionController = new FakeController()) {
   editor.focused = true;
   return { editor, keys };
 }
+test("editor reuses the query across input and paint, and respects changing host eligibility", async () => {
+  const controller = new FakeController();
+  const { editor } = setup(controller);
+  editor.setText("he");
+  editor.handleInput("l");
+  const query = controller.query;
+  assert.deepEqual(query, { before: "", prefix: "hel" });
+  editor.render(80);
+  assert.equal(controller.query, query);
+  editor.focused = false;
+  editor.render(80);
+  assert.equal(controller.query, undefined);
+  editor.focused = true;
+  editor.render(80);
+  assert.deepEqual(controller.query, query);
+  editor.handleInput("\x1b[D");
+  editor.render(80);
+  assert.equal(controller.query, undefined);
+  editor.handleInput("\x1b[C");
+  assert.deepEqual(controller.query, query);
+  editor.handleInput("\x1b[200~");
+  editor.render(80);
+  assert.equal(controller.query, undefined);
+  editor.handleInput("\x1b[201~");
+  assert.deepEqual(controller.query, query);
+
+  editor.setAutocompleteProvider({
+    async getSuggestions() {
+      return {
+        items: [
+          { value: "help", label: "help" },
+          { value: "hello", label: "hello" },
+        ],
+        prefix: "hel",
+      };
+    },
+    applyCompletion() {
+      assert.fail("The host menu should be dismissed without accepting");
+    },
+  });
+  editor.setText("hel");
+  editor.handleInput("\t");
+  await tick();
+  assert.equal(editor.isShowingAutocomplete(), true);
+  editor.render(80);
+  assert.equal(controller.query, undefined);
+  editor.handleInput("\x1b");
+  editor.render(80);
+  assert.equal(editor.isShowingAutocomplete(), false);
+  assert.deepEqual(controller.query, query);
+});
+
+test("stationary editor reflects dictionary load, learning, decay, merge, and clear", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ghost-editor-dictionary-"));
+  const path = join(dir, "dictionary.json");
+  const common = [["because", 0.001]] as const;
+  let now = Date.now();
+  const dictionary = new PersonalDictionaryStore(path, {
+    common,
+    now: () => now,
+    debounceMs: 60_000,
+  });
+  const writer = new PersonalDictionaryStore(path, {
+    common,
+    now: () => now,
+    debounceMs: 60_000,
+  });
+  let reply!: (value: Suggestion) => void;
+  const model: Predictor = {
+    async ready() {},
+    async complete(_before, prefix) {
+      return prefix === "becau"
+        ? new Promise((resolve) => {
+            reply = resolve;
+          })
+        : null;
+    },
+    async observe() {},
+    async feedback() {},
+    async persist() {},
+    async close() {},
+  };
+  const hybrid = new HybridPredictor(model, dictionary);
+  let updates = 0;
+  const controller = new GhostController(hybrid, () => updates++);
+  t.after(async () => {
+    controller.dispose();
+    await Promise.all([hybrid.close(), writer.close()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const { editor } = setup(controller);
+  const suffix = () => {
+    editor.render(80);
+    return controller.visible({
+      text: editor.getText(),
+      ...editor.getCursor(),
+      session: "test",
+    });
+  };
+
+  editor.setText("becau");
+  assert.equal(suffix(), null);
+  await dictionary.load();
+  assert.equal(suffix(), "se");
+  reply({ suffix: "wrong", confidence: 1 });
+  await tick();
+  assert.equal(updates, 0);
+  assert.equal(suffix(), "se");
+
+  editor.setText("capric");
+  assert.equal(suffix(), null);
+  dictionary.recordPrompt("capricorn");
+  dictionary.recordPrompt("capricorn");
+  assert.equal(suffix(), "orn");
+  now += 30 * 86_400_000;
+  assert.equal(suffix(), null);
+
+  editor.setText("novel");
+  assert.equal(suffix(), null);
+  await writer.load();
+  writer.recordAcceptance("novel", "ist");
+  await writer.persist();
+  assert.equal(suffix(), null);
+  await dictionary.persist();
+  assert.equal(suffix(), "ist");
+  await dictionary.clear();
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "novel");
+  assert.equal(suffix(), null);
+});
 test("real CustomEditor render is pure and Enter excludes ghost", () => {
   const { editor } = setup();
   editor.setText("hel");
