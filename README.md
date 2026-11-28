@@ -71,7 +71,7 @@ On the first interactive start, the small model's files are downloaded, verified
 [![View in Pi Catalog](assets/pi-catalog.svg)](https://pi.dev/packages/pi-autocomplete) [![Report an Issue](assets/github-issues.svg)](https://github.com/softsock/pi-autocomplete/issues)
 
 <details>
-<summary>*Pi compatibility and switching from npm*</summary>
+<summary>Pi compatibility and switching from npm</summary>
 
 Both Pi peer packages use `>=1.3.0 <1.8.0`. Pi 1.3.0 is the existing development baseline, and CI also checks installation, discovery, editor rendering, and keybindings on Pi 1.7.0. The upper bound is extended when the next Pi minor passes those checks. Pi supplies both peers when it loads the extension, so they are excluded from the installed extension's dependencies. See [Pi's package documentation](https://docs.pi.dev/latest/packages#declare-dependencies).
 
