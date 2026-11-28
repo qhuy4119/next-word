@@ -14,6 +14,7 @@ export interface Suggestion {
 }
 export interface Predictor {
   fastComplete?(before: string, prefix: string): Suggestion | undefined;
+  completeFallback?(before: string, prefix: string): Promise<Suggestion | null>;
   ready(): Promise<void>;
   complete(before: string, prefix: string): Promise<Suggestion | null>;
   observe(prompts: string[]): Promise<void>;

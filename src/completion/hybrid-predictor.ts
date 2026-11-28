@@ -57,10 +57,15 @@ export class HybridPredictor implements Predictor {
     return this.dictionary.lookup(prefix);
   }
   async complete(before: string, prefix: string): Promise<Suggestion | null> {
-    if (this.closed) return null;
-    const fast = this.fastComplete(before, prefix);
-    if (fast) return fast;
-    if (this.modelFailed) return null;
+    return (
+      this.fastComplete(before, prefix) ?? this.completeFallback(before, prefix)
+    );
+  }
+  async completeFallback(
+    before: string,
+    prefix: string,
+  ): Promise<Suggestion | null> {
+    if (this.closed || this.modelFailed) return null;
     try {
       return await this.model.complete(before, prefix);
     } catch (e) {

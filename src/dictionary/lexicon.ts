@@ -65,6 +65,9 @@ export class DictionaryIndex {
   private keys: string[] = [];
   private pairsByPrefix = new Map<string, Map<string, PrefixStats>>();
   private dirty = true;
+  private lastLookup:
+    | { prefix: string; suffix: string | undefined }
+    | undefined;
   private policy: typeof defaults;
 
   constructor(common: CommonWords, options: Partial<typeof defaults> = {}) {
@@ -86,7 +89,7 @@ export class DictionaryIndex {
     this.pairs = new Map(
       state.pairs.map((p) => [pairKey(p.prefix, p.word), { ...p }]),
     );
-    this.dirty = true;
+    this.invalidate();
   }
 
   learnPrompt(text: string, now: number): void {
@@ -106,7 +109,7 @@ export class DictionaryIndex {
         updatedAt: at,
       });
     }
-    this.dirty = true;
+    this.invalidate();
     this.prune(now);
   }
 
@@ -127,12 +130,18 @@ export class DictionaryIndex {
     });
     if (!this.words.has(word))
       this.words.set(word, { word, promptCount: 0, updatedAt: now });
-    this.dirty = true;
+    this.invalidate();
     this.prune(now);
+  }
+
+  private invalidate(): void {
+    this.dirty = true;
+    this.lastLookup = undefined;
   }
 
   private prune(now: number): void {
     if (this.pairs.size > this.policy.maxPairs) {
+      this.invalidate();
       const pairs = [...this.pairs.values()].sort(
         (a, b) =>
           decay(b.acceptCount, b.updatedAt, now) -
@@ -146,6 +155,7 @@ export class DictionaryIndex {
       );
     }
     if (this.words.size > this.policy.maxWords) {
+      this.invalidate();
       const accepts = new Map<string, number>();
       for (const p of this.pairs.values())
         accepts.set(
@@ -175,6 +185,15 @@ export class DictionaryIndex {
   }
 
   lookup(rawPrefix: string, now: number): Suggestion | undefined {
+    const suffix =
+      this.lastLookup?.prefix === rawPrefix
+        ? this.lastLookup.suffix
+        : this.rank(rawPrefix, now);
+    return suffix ? { suffix, confidence: 1 } : undefined;
+  }
+
+  private rank(rawPrefix: string, now: number): string | undefined {
+    this.lastLookup = { prefix: rawPrefix, suffix: undefined };
     const prefix = normalizeWord(rawPrefix),
       policy = this.policy;
     if ([...prefix].filter((c) => /\p{L}/u.test(c)).length < policy.minPrefix)
@@ -221,6 +240,9 @@ export class DictionaryIndex {
       const word = this.keys[i],
         personal = this.words.get(word),
         pair = prefixPairs?.get(word);
+      // Learned counts can cross ranking thresholds even without any writes.
+      if (personal?.promptCount || pair?.acceptCount)
+        this.lastLookup = undefined;
       const common = this.common.get(word) ?? 0;
       const count = personal
         ? decay(personal.promptCount, personal.updatedAt, now)
@@ -251,6 +273,7 @@ export class DictionaryIndex {
     let suffix = top.word.slice(prefix.length);
     if (rawPrefix === upper) suffix = suffix.toUpperCase();
     if (rawPrefix.includes("’")) suffix = suffix.replaceAll("'", "’");
-    return suffix ? { suffix, confidence: 1 } : undefined;
+    if (this.lastLookup) this.lastLookup.suffix = suffix;
+    return suffix || undefined;
   }
 }

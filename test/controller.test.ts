@@ -69,6 +69,26 @@ test("Escape tombstone, reset, sessions and dispose reject late results", async 
     assert.equal(f.controller.visible(s), null, operation);
   }
 });
+test("unchanged text is rescheduled after reset or switching sessions while ineligible", async () => {
+  for (const change of ["reset", "session"]) {
+    const f = setup();
+    const query = { before: "", prefix: "hel" };
+    const previous = snap();
+    f.controller.update(previous, query);
+    f.controller.update(previous, undefined);
+    const current = change === "session" ? snap("hel", "two") : previous;
+    if (change === "reset") f.controller.reset();
+    else f.controller.update(current, undefined);
+    f.controller.update(current, query);
+    f.replies.shift()!({ suffix: "wrong", confidence: 1 });
+    await tick();
+    assert.deepEqual(f.calls, ["hel", "hel"]);
+    assert.equal(f.controller.visible(current), null);
+    f.replies.shift()!({ suffix: "lo", confidence: 1 });
+    await tick();
+    assert.equal(f.controller.visible(current), "lo");
+  }
+});
 test("projection and divergence feedback once; reject malformed outputs", async () => {
   const f = setup();
   const s = snap();
@@ -164,6 +184,20 @@ test("fast dictionary hit bypasses active LLM and survives late results and Esca
   f.controller.update(snap("becau"), { before: "", prefix: "becau" });
   assert.equal(f.controller.visible(snap("becau")), null);
   assert.deepEqual(f.feedback, [false]);
+});
+
+test("projected dictionary suffix disappears when its source no longer supports it", () => {
+  const f = setup();
+  let available = true;
+  f.backend.fastComplete = (_before, prefix) =>
+    available && prefix === "hel" ? { suffix: "lo", confidence: 1 } : undefined;
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  assert.equal(f.controller.visible(snap("hel")), "lo");
+  f.controller.update(snap("hell"), { before: "", prefix: "hell" });
+  assert.equal(f.controller.visible(snap("hell")), "o");
+  available = false;
+  f.controller.update(snap("hell"), { before: "", prefix: "hell" });
+  assert.equal(f.controller.visible(snap("hell")), null);
 });
 
 test("dictionary ready after an in-flight miss wins for the same snapshot", async () => {
