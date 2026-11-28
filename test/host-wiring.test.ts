@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   Container,
   ProcessTerminal,
@@ -26,6 +29,18 @@ import ghostAutocomplete from "../src/pi-autocomplete.ts";
 import type { Predictor } from "../src/completion/types.ts";
 import { GhostTextEditor } from "../src/editor/ghost-text-editor.ts";
 import { fileURLToPath } from "node:url";
+
+let stateDir: string;
+const originalStateDir = process.env.PI_GHOST_STATE_DIR;
+before(async () => {
+  stateDir = await mkdtemp(join(tmpdir(), "ghost-host-wiring-"));
+  process.env.PI_GHOST_STATE_DIR = stateDir;
+});
+after(async () => {
+  if (originalStateDir === undefined) delete process.env.PI_GHOST_STATE_DIR;
+  else process.env.PI_GHOST_STATE_DIR = originalStateDir;
+  await rm(stateDir, { recursive: true, force: true });
+});
 
 for (const outcome of ["ready", "failure"] as const) {
   test(`session startup prepares the model without input and reports ${outcome}`, async () => {
@@ -104,7 +119,7 @@ for (const outcome of ["ready", "failure"] as const) {
       await extension.commands.get("ghost")!.handler("status", ctx as never);
       assert.match(
         notifications.pop()!,
-        /^Ghost: dictionary (loading|ready); model preparing model$/,
+        /^Ghost: dictionary (loading|ready); model preparing model; learning on$/,
       );
       if (outcome === "ready") finish("model");
       else reject(new Error("offline"));
@@ -118,8 +133,8 @@ for (const outcome of ["ready", "failure"] as const) {
       assert.match(
         notifications.pop()!,
         outcome === "ready"
-          ? /^Ghost: dictionary (loading|ready); model ready$/
-          : /^Ghost: dictionary (loading|ready); model unavailable: offline$/,
+          ? /^Ghost: dictionary (loading|ready); model ready; learning on$/
+          : /^Ghost: dictionary (loading|ready); model unavailable: offline; learning on$/,
       );
     } finally {
       finish?.("model");

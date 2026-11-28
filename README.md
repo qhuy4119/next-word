@@ -119,11 +119,15 @@ Repeated words inside one submitted prompt count once.
 
 Code, paths, slash commands and paste markers are excluded from personal vocabulary learning.
 
+The dictionary stores learned words, counts and timestamps, and accepted prefix–word pairs in `dictionary/personal-v1.json` under `~/.pi/agent/ghost-autocomplete` by default. When set, `PI_GHOST_STATE_DIR` replaces that base directory. On Linux and macOS the extension sets `0700` on the dictionary directory and creates new dictionary files, including temporary files, with `0600`. It tightens the permissions of an existing dictionary owned by your account when it opens it. If it cannot safely open the personal dictionary, it reports a warning and other completions remain available. Use a state directory you control. On Windows, access follows the filesystem's inherited ACLs.
+
+Run `/ghost learning off` to stop learning from new submitted prompts and accepted suggestions while keeping completions available. Previously learned words can still appear in suggestions. This also stops passing new prompts to the local model's separate recent-prompt memory (`memory.json`). The preference persists across restarts and dictionary clearing. Restart any other running Pi instances sharing that state directory to pick up the change. Run `/ghost learning on` to resume learning.
+
 Pi can resume local dictionary writes after a crash once the previous lock owner is gone. Share the dictionary between sessions running in the same OS instance. Words still waiting to be saved at the time of the crash may be lost.
 
 If an upgrade reports an empty legacy `personal-v1.json.lock` directory, close all Pi sessions using that dictionary, remove the empty directory at the path in the warning, and restart Pi. Keep `personal-v1.json`, which contains the saved vocabulary. The current version creates an empty `.lock` file to prevent older versions from writing concurrently. To roll back, close all Pi sessions and remove that empty file before starting the older version.
 
-To clear the learned dictionary:
+To clear the learned dictionary, run the command below. The model's separate recent-prompt memory remains on disk.
 
 ```text
 /ghost dictionary clear
@@ -149,10 +153,12 @@ Pi's own slash commands and file completion keep priority.
 /ghost off
 /ghost status
 /ghost retry
+/ghost learning off
+/ghost learning on
 /ghost dictionary clear
 ```
 
-`/ghost status` reports dictionary and model readiness separately.
+`/ghost status` reports dictionary readiness, model readiness, and whether learning is on.
 
 `/ghost retry` retries predictor initialization after a failure.
 

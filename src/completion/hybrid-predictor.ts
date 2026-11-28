@@ -5,6 +5,7 @@ export class HybridPredictor implements Predictor {
   private model: Predictor;
   private dictionary: PersonalDictionaryStore;
   private diagnostic: (message: string) => void;
+  private learningEnabled: () => boolean;
   private startup?: Promise<void>;
   private closing?: Promise<void>;
   private closed = false;
@@ -15,10 +16,12 @@ export class HybridPredictor implements Predictor {
     model: Predictor,
     dictionary: PersonalDictionaryStore,
     diagnostic = (_message: string) => {},
+    learningEnabled = () => true,
   ) {
     this.model = model;
     this.dictionary = dictionary;
     this.diagnostic = diagnostic;
+    this.learningEnabled = learningEnabled;
   }
   get dictionaryStatus(): string {
     return this.dictionaryFailed ? "unavailable" : this.dictionary.status;
@@ -66,7 +69,7 @@ export class HybridPredictor implements Predictor {
     }
   }
   async observe(prompts: string[]): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || !this.learningEnabled()) return;
     for (const prompt of prompts) this.dictionary.recordPrompt(prompt);
     if (!this.modelFailed)
       void this.model.observe(prompts).catch((e) => this.failModel(e));
@@ -77,7 +80,7 @@ export class HybridPredictor implements Predictor {
     suffix: string,
     accepted: boolean,
   ): Promise<void> {
-    if (!this.closed && accepted)
+    if (!this.closed && accepted && this.learningEnabled())
       this.dictionary.recordAcceptance(prefix, suffix);
     // Native SmolLM2 feedback is a no-op. Rejections also include context changes.
   }

@@ -41,6 +41,9 @@ export default function ghostAutocomplete(
     );
   }
   let enabled = true;
+  let learningEnabled = false;
+  let learningPreference: Promise<void> | undefined;
+  let dictionary: PersonalDictionaryStore | undefined;
   let runtime: HybridPredictor | undefined;
   let controller: GhostController | undefined;
   let factory: EditorFactory;
@@ -55,6 +58,30 @@ export default function ghostAutocomplete(
       }
     | undefined;
   const observed = new WeakSet<object>();
+  function openDictionary(diagnostic: (message: string) => void) {
+    return (
+      services.createDictionary?.(diagnostic) ??
+      new PersonalDictionaryStore(personalDictionaryPath(), {
+        onDiagnostic: diagnostic,
+      })
+    );
+  }
+  function dictionaryFor(ctx: ExtensionContext) {
+    return dictionary ?? openDictionary((m) => ctx.ui.notify(m, "warning"));
+  }
+  function loadLearningPreference(ctx: ExtensionContext): Promise<void> {
+    return (learningPreference ??= dictionaryFor(ctx)
+      .readLearningPreference()
+      .then((value) => {
+        learningEnabled = value;
+      })
+      .catch((error) => {
+        ctx.ui.notify(
+          `Ghost learning is off because its preference could not be read: ${String(error)}`,
+          "warning",
+        );
+      }));
+  }
   async function stop(ctx: ExtensionContext): Promise<void> {
     if (ownership) {
       ownership.active = false;
@@ -70,6 +97,7 @@ export default function ghostAutocomplete(
     if (ctx.mode === "tui") ctx.ui.setStatus("ghost", undefined);
     const old = runtime;
     runtime = undefined;
+    dictionary = undefined;
     if (old) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -94,7 +122,7 @@ export default function ghostAutocomplete(
       }
     }
   }
-  function start(ctx: ExtensionContext): void {
+  async function start(ctx: ExtensionContext): Promise<void> {
     if (ctx.mode !== "tui" || !enabled) return;
     let reported = false;
     let repaint = () => {};
@@ -159,12 +187,13 @@ export default function ghostAutocomplete(
       else if (owns())
         ctx.ui.notify(`${message}. Use /ghost retry.`, "warning");
     };
-    const dictionary =
-      services.createDictionary?.(diagnostic) ??
-      new PersonalDictionaryStore(personalDictionaryPath(), {
-        onDiagnostic: diagnostic,
-      });
-    runtime = new HybridPredictor(model, dictionary, diagnostic);
+    dictionary = openDictionary(diagnostic);
+    runtime = new HybridPredictor(
+      model,
+      dictionary,
+      diagnostic,
+      () => learningEnabled,
+    );
     controller = new GhostController(
       runtime,
       () => {
@@ -202,11 +231,12 @@ export default function ghostAutocomplete(
         if (owns()) repaint();
       })
       .catch(() => {});
+    await loadLearningPreference(ctx);
   }
   pi.on("session_start", async (_event, ctx) => {
     if (context) await stop(context);
     context = ctx;
-    start(ctx);
+    await start(ctx);
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     await stop(ctx);
@@ -233,25 +263,42 @@ export default function ghostAutocomplete(
   });
   pi.registerCommand("ghost", {
     description:
-      "Ghost word completion: on | off | status | retry | dictionary clear",
+      "Ghost word completion: on | off | status | retry | learning on | learning off | dictionary clear",
     handler: async (args, ctx) => {
       const action = args.trim() || "status";
       if (action === "status") {
+        await loadLearningPreference(ctx);
         const model =
           runtime?.modelStatus === "loading" ? status : runtime?.modelStatus;
         ctx.ui.notify(
-          `Ghost: ${enabled && runtime ? `dictionary ${runtime.dictionaryStatus}; model ${model}` : "off"}`,
+          `Ghost: ${enabled && runtime ? `dictionary ${runtime.dictionaryStatus}; model ${model}` : "off"}; learning ${learningEnabled ? "on" : "off"}`,
           "info",
         );
+        return;
+      }
+      if (action === "learning on" || action === "learning off") {
+        const next = action === "learning on";
+        learningPreference = loadLearningPreference(ctx).then(async () => {
+          if (!next) learningEnabled = false;
+          try {
+            await dictionaryFor(ctx).setLearningPreference(next);
+            learningEnabled = next;
+            ctx.ui.notify(`Ghost learning ${next ? "on" : "off"}`, "info");
+          } catch (error) {
+            ctx.ui.notify(
+              `Ghost could not save the learning preference. Learning is ${learningEnabled ? "on" : "off"} in this Pi instance. ${String(error)}`,
+              "warning",
+            );
+          }
+        });
+        await learningPreference;
         return;
       }
       if (action === "dictionary clear") {
         try {
           if (runtime) await runtime.clearDictionary();
           else {
-            const dictionary =
-              services.createDictionary?.((m) => ctx.ui.notify(m, "warning")) ??
-              new PersonalDictionaryStore(personalDictionaryPath());
+            const dictionary = dictionaryFor(ctx);
             try {
               await dictionary.clear();
             } finally {
@@ -270,7 +317,7 @@ export default function ghostAutocomplete(
       }
       if (!["on", "off", "retry"].includes(action)) {
         ctx.ui.notify(
-          "Usage: /ghost on|off|status|retry|dictionary clear",
+          "Usage: /ghost on | off | status | retry | learning on | learning off | dictionary clear",
           "warning",
         );
         return;
@@ -278,7 +325,7 @@ export default function ghostAutocomplete(
       await stop(ctx);
       enabled = action !== "off";
       context = ctx;
-      if (enabled) start(ctx);
+      if (enabled) await start(ctx);
     },
   });
 }

@@ -1,5 +1,6 @@
-import { readFile, writeFile, mkdir, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   DictionaryIndex,
@@ -26,6 +27,38 @@ type Delta =
   | { words: string[]; at: number }
   | { prefix: string; suffix: string; at: number };
 const empty = (): DictionaryState => ({ words: [], pairs: [] });
+
+async function openPrivatePath(path: string, directory = false) {
+  // Check and tighten permissions on the opened object without following a symlink.
+  const flags =
+    constants.O_RDONLY |
+    constants.O_NOFOLLOW |
+    (directory ? constants.O_DIRECTORY : constants.O_NONBLOCK);
+  const handle = await open(path, flags).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    },
+  );
+  if (!handle) return;
+  try {
+    const info = await handle.stat();
+    if (
+      info.uid !== process.getuid!() ||
+      (directory ? !info.isDirectory() : !info.isFile() || info.nlink > 1)
+    )
+      throw new Error(`Cannot secure dictionary storage at ${path}`);
+    const mode = directory ? 0o700 : 0o600;
+    if ((info.mode & 0o7777) !== mode) {
+      await handle.chmod(mode);
+      if (((await handle.stat()).mode & 0o7777) !== mode)
+        throw new Error(`Cannot set private dictionary permissions at ${path}`);
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
 
 export class PersonalDictionaryStore {
   private path: string;
@@ -72,7 +105,8 @@ export class PersonalDictionaryStore {
       }
       this.index = new DictionaryIndex(common);
       try {
-        this.index.replace(await this.readState());
+        if (await this.prepareDirectory(false))
+          this.index.replace(await this.readState());
       } catch (e) {
         this.warn(`Dictionary personal load failed: ${String(e)}`);
       }
@@ -127,15 +161,69 @@ export class PersonalDictionaryStore {
     else index.accept(delta.prefix, delta.suffix, delta.at);
   }
 
+  private async prepareDirectory(create: boolean): Promise<boolean> {
+    const path = dirname(this.path);
+    if (create) await mkdir(path, { recursive: true, mode: 0o700 });
+    if (process.platform === "win32") return true;
+    const handle = await openPrivatePath(path, true);
+    if (!handle) {
+      if (create)
+        throw new Error(`Dictionary directory disappeared at ${path}`);
+      return false;
+    }
+    await handle.close();
+    return true;
+  }
+
+  private get learningMarker(): string {
+    return join(dirname(this.path), "learning-disabled");
+  }
+
+  async readLearningPreference(): Promise<boolean> {
+    if (!(await this.prepareDirectory(false))) return true;
+    const marker = await lstat(this.learningMarker).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      },
+    );
+    if (!marker) return true;
+    if (!marker.isFile() || marker.size !== 0)
+      throw new Error(`Invalid learning preference at ${this.learningMarker}`);
+    return false;
+  }
+
+  async setLearningPreference(enabled: boolean): Promise<void> {
+    if (!(await this.prepareDirectory(!enabled))) return;
+    if (enabled) {
+      await rm(this.learningMarker, { force: true });
+    } else {
+      const marker = await open(this.learningMarker, "wx", 0o600).catch(
+        async (error: NodeJS.ErrnoException) => {
+          if (error.code !== "EEXIST" || (await this.readLearningPreference()))
+            throw error;
+        },
+      );
+      await marker?.close();
+    }
+  }
+
   private async readState(): Promise<DictionaryState> {
     let text: string;
+    const handle =
+      process.platform === "win32"
+        ? undefined
+        : await openPrivatePath(this.path);
     try {
-      text = await (this.options.read ?? ((p) => readFile(p, "utf8")))(
-        this.path,
-      );
+      if (this.options.read) text = await this.options.read(this.path);
+      else if (handle) text = await handle.readFile("utf8");
+      else if (process.platform === "win32")
+        text = await readFile(this.path, "utf8");
+      else return empty();
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return empty();
       throw e;
+    } finally {
+      await handle?.close();
     }
     let data: { version?: number; words?: unknown; pairs?: unknown };
     try {
@@ -204,32 +292,40 @@ export class PersonalDictionaryStore {
   private async commit(clear: boolean): Promise<void> {
     await this.load();
     if (!clear && !this.pending.length) return;
-    await mkdir(dirname(this.path), { recursive: true });
+    await this.prepareDirectory(true);
     const temp = `${this.path}.${randomUUID()}.tmp`;
     const release = await acquireDictionaryLock(
       this.path,
       this.options.lockTimeoutMs ?? 2000,
       (message) => this.warn(message),
     );
+    let tempCreated = false;
     try {
       const merged = new DictionaryIndex([]);
       if (!clear) merged.replace(await this.readState());
+      else if (process.platform !== "win32")
+        await (await openPrivatePath(this.path))?.close();
       const count = this.pending.length;
       if (!clear)
         for (const delta of this.pending.slice(0, count))
           this.apply(merged, delta);
-      await writeFile(
-        temp,
-        JSON.stringify({ version: 1, ...merged.snapshot(this.now()) }) + "\n",
-        "utf8",
-      );
+      const file = await open(temp, "wx", 0o600);
+      tempCreated = true;
+      try {
+        await file.writeFile(
+          JSON.stringify({ version: 1, ...merged.snapshot(this.now()) }) + "\n",
+          "utf8",
+        );
+      } finally {
+        await file.close();
+      }
       await rename(temp, this.path);
       this.pending.splice(0, count);
       this.index.replace(merged.snapshot(this.now()));
       for (const delta of this.pending) this.apply(this.index, delta);
     } finally {
       try {
-        await rm(temp, { force: true });
+        if (tempCreated) await rm(temp, { force: true });
       } catch (error) {
         this.warn(
           `Dictionary temporary file cleanup failed at ${temp}: ${String(error)}`,
