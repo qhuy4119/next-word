@@ -81,9 +81,6 @@ Switching from npm? Run `pi remove npm:pi-autocomplete` before installing the Gi
 
 ## ⚙️ How it works
 
-<details>
-<summary>From a typed prefix to a suggestion</summary>
-
 The completion path is roughly:
 
 ```text
