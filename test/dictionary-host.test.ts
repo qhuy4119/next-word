@@ -26,7 +26,7 @@ import { PersonalDictionaryStore } from "../src/dictionary/store.ts";
 import type { Predictor } from "../src/completion/types.ts";
 import type { GhostTextEditor } from "../src/editor/ghost-text-editor.ts";
 
-test("Pi dictionary works before model ready, learns interactive input, clears, and closes", async (t) => {
+test("Pi dictionary learns before model ready and honors learning off across restarts and clearing", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ghost-host-dictionary-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "dictionary.json"),
@@ -35,40 +35,48 @@ test("Pi dictionary works before model ready, learns interactive input, clears, 
     preparations = 0,
     completions = 0;
   let dictionary!: PersonalDictionaryStore;
+  const observedPrompts: string[] = [];
   const model: Predictor = {
     async ready() {},
     async complete() {
       completions++;
       return null;
     },
-    async observe() {},
+    async observe(prompts) {
+      observedPrompts.push(...prompts);
+    },
     async feedback() {},
     async persist() {},
     async close() {},
   };
-  const extension = await loadExtensionFromFactory(
-    (pi) =>
-      ghostAutocomplete(pi, {
-        checkNative() {},
-        load: () => model,
-        prepare() {
-          preparations++;
-          return new Promise((r) => {
-            finish = r;
-          });
-        },
-        createDictionary(diagnostic) {
-          dictionary = new PersonalDictionaryStore(path, {
-            common: [["because", 0.001]],
-            onDiagnostic: diagnostic,
-          });
-          return dictionary;
-        },
-      }),
-    process.cwd(),
-    createEventBus(),
-    createExtensionRuntime(),
-  );
+  const openExtension = () =>
+    loadExtensionFromFactory(
+      (pi) =>
+        ghostAutocomplete(pi, {
+          checkNative() {},
+          load: () => model,
+          prepare() {
+            preparations++;
+            return new Promise((r) => {
+              finish = r;
+            });
+          },
+          createDictionary(diagnostic) {
+            dictionary = new PersonalDictionaryStore(path, {
+              common: [
+                ["because", 0.001],
+                ["elephant", 0.001],
+              ],
+              onDiagnostic: diagnostic,
+            });
+            return dictionary;
+          },
+        }),
+      process.cwd(),
+      createEventBus(),
+      createExtensionRuntime(),
+    );
+  let extension = await openExtension();
   let factory: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0];
   const ctx = {
     mode: "tui",
@@ -99,12 +107,15 @@ test("Pi dictionary works before model ready, learns interactive input, clears, 
   tui.requestRender = () => {};
   const keys = new KeybindingsManager();
   setKeybindings(keys);
-  const editor = factory!(tui, getEditorTheme(), keys) as GhostTextEditor;
-  editor.focused = true;
-  editor.setText("becau");
-  editor.render(80);
-  editor.handleInput("\t");
-  assert.equal(editor.getText(), "because");
+  const accept = (prefix: string, word: string) => {
+    const editor = factory!(tui, getEditorTheme(), keys) as GhostTextEditor;
+    editor.focused = true;
+    editor.setText(prefix);
+    editor.render(80);
+    editor.handleInput("\t");
+    assert.equal(editor.getText(), word);
+  };
+  accept("becau", "because");
   assert.equal(completions, 0);
   const event = { type: "input", source: "interactive", text: "capricorn" };
   await emit("input", event);
@@ -116,18 +127,90 @@ test("Pi dictionary works before model ready, learns interactive input, clears, 
   await emit("input", { ...event, source: "rpc", text: "rpcword" });
   assert.equal(dictionary.lookup("rpcw"), undefined);
   await command("status");
-  assert.match(messages.pop()!, /dictionary ready; model preparing/);
-  await command("dictionary clear");
-  assert.equal(dictionary.lookup("capric"), undefined);
+  assert.match(
+    messages.pop()!,
+    /dictionary ready.*model preparing.*learning on/,
+  );
+  const originalFactory = factory;
+  await command("learning off");
+  assert.equal(factory, originalFactory);
+  const submit = (text: string) => emit("input", { ...event, text });
+  await submit("octopus");
+  await submit("octopus");
+  accept("eleph", "elephant");
   finish("model");
   await new Promise((r) => setImmediate(r));
-  await command("off");
+  assert.deepEqual(observedPrompts, ["capricorn", "capricorn"]);
+  await emit("session_shutdown");
   assert.equal(factory, undefined);
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(
+    saved.words.map((entry: { word: string }) => entry.word),
+    ["because", "capricorn"],
+  );
+  assert.deepEqual(
+    saved.pairs.map((entry: { word: string }) => entry.word),
+    ["because"],
+  );
+
+  extension = await openExtension();
+  await emit("session_start");
+  await dictionary.load();
+  await command("status");
+  assert.match(messages.pop()!, /dictionary ready.*learning off/);
+  accept("capric", "capricorn");
+  await submit("rhinoceros");
+  await submit("rhinoceros");
+  assert.equal(dictionary.lookup("rhino"), undefined);
+  await dictionary.persist();
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), saved);
+  await command("dictionary clear");
+  assert.equal(dictionary.lookup("capric"), undefined);
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
     version: 1,
     words: [],
     pairs: [],
   });
+  assert.equal(await dictionary.readLearningPreference(), false);
+
+  await command("off");
+  await command("status");
+  assert.match(messages.pop()!, /Ghost: off.*learning off/);
+  await command("learning on");
+  await command("on");
+  await dictionary.load();
+  accept("eleph", "elephant");
+  await submit("octopus");
+  await submit("octopus");
+  assert.equal(dictionary.lookup("octop")?.suffix, "us");
+  await emit("session_shutdown");
+  const resumed = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(
+    resumed.words.map((entry: { word: string }) => entry.word),
+    ["elephant", "octopus"],
+  );
+  assert.deepEqual(
+    resumed.pairs.map((entry: { word: string }) => entry.word),
+    ["elephant"],
+  );
+  assert.equal(await dictionary.readLearningPreference(), true);
+
+  await mkdir(join(dir, "learning-disabled"));
+  await command("learning off");
+  assert.match(
+    messages.pop()!,
+    /could not save the learning preference.*Learning is off in this Pi instance/,
+  );
+  extension = await openExtension();
+  await emit("session_start");
+  await dictionary.load();
+  assert.match(
+    messages.pop()!,
+    /learning is off because its preference could not be read/,
+  );
+  await submit("capricorn");
+  await submit("capricorn");
+  assert.equal(dictionary.lookup("capric"), undefined);
   await emit("session_shutdown");
 });
 

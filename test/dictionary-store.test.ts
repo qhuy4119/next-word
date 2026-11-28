@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
-import {
+import fs, {
+  chmod,
+  link,
   mkdtemp,
   readFile,
   readdir,
@@ -10,6 +13,8 @@ import {
   mkdir,
   rm,
   rmdir,
+  stat,
+  symlink,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -26,6 +31,115 @@ const options = {
   now: () => 1_800_000_000_000,
   debounceMs: 60_000,
 };
+
+test(
+  "new dictionary data stays private from temporary creation through replacement",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const path = join(
+      dirname(await fixture(t)),
+      "dictionary",
+      "personal-v1.json",
+    );
+    const originalUmask = process.umask(0);
+    t.after(() => {
+      process.umask(originalUmask);
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    let temporaryMode: number | undefined;
+    const rename = fs.rename;
+    t.mock.method(fs, "rename", async (from: string, to: string) => {
+      if (to === path) temporaryMode = (await stat(from)).mode & 0o777;
+      await rename(from, to);
+    });
+    syncBuiltinESMExports();
+
+    const store = new PersonalDictionaryStore(path, options);
+    store.recordPrompt("capricorn");
+    await store.close();
+    assert.equal((await stat(dirname(path))).mode & 0o777, 0o700);
+    assert.equal(temporaryMode, 0o600);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.match(await readFile(path, "utf8"), /capricorn/);
+  },
+);
+
+test(
+  "opening a legacy dictionary tightens its permissions without rewriting it",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const path = join(
+      dirname(await fixture(t)),
+      "dictionary",
+      "personal-v1.json",
+    );
+    const directory = dirname(path);
+    const seed = new PersonalDictionaryStore(path, options);
+    seed.recordAcceptance("capric", "orn");
+    await seed.close();
+    const saved = await readFile(path, "utf8");
+    await chmod(directory, 0o775);
+    await chmod(path, 0o644);
+    const reopened = new PersonalDictionaryStore(path, options);
+    await reopened.load();
+    await reopened.close();
+    assert.equal((await stat(directory)).mode & 0o777, 0o700);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.equal(await readFile(path, "utf8"), saved);
+  },
+);
+
+test(
+  "unsafe dictionary links leave the target and bundled completions intact",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const base = dirname(await fixture(t));
+    const target = join(base, "target");
+    await mkdir(target);
+    await chmod(target, 0o755);
+    const targetFile = join(target, "personal-v1.json");
+    const saved = '{"version":1,"words":[],"pairs":[]}';
+    await writeFile(targetFile, saved);
+    await chmod(targetFile, 0o644);
+    const path = join(base, "dictionary", "personal-v1.json");
+    await symlink(target, dirname(path));
+    for (const install of [
+      async () => {},
+      async () => {
+        await rm(dirname(path));
+        await mkdir(dirname(path));
+        await symlink(targetFile, path);
+      },
+      async () => {
+        await rm(path);
+        await link(targetFile, path);
+      },
+    ]) {
+      await install();
+      const warnings: string[] = [];
+      const store = new PersonalDictionaryStore(path, {
+        ...options,
+        common: [["because", 0.001]],
+        onDiagnostic: (message) => warnings.push(message),
+      });
+      await store.load();
+      assert.equal(store.lookup("becau")?.suffix, "se");
+      assert.match(warnings[0], /personal load failed/);
+      await assert.rejects(store.clear());
+      await store.close();
+      assert.equal((await stat(target)).mode & 0o777, 0o755);
+      assert.equal((await stat(targetFile)).mode & 0o777, 0o644);
+      assert.equal(await readFile(targetFile, "utf8"), saved);
+    }
+  },
+);
 
 function writer(t: TestContext, path: string, word: string, mode = "write") {
   const child = fork(
@@ -155,6 +269,8 @@ test("store merges concurrent writers without double counting and survives resta
 test("observations before load and during deferred reads survive load and close", async (t) => {
   const path = await fixture(t);
   let release!: (text: string) => void;
+  let startRead!: () => void;
+  const readStarted = new Promise<void>((resolve) => (startRead = resolve));
   let first = true;
   const store = new PersonalDictionaryStore(path, {
     ...options,
@@ -163,6 +279,7 @@ test("observations before load and during deferred reads survive load and close"
         first = false;
         return new Promise<string>((r) => {
           release = r;
+          startRead();
         });
       }
       return readFile(p, "utf8");
@@ -170,7 +287,7 @@ test("observations before load and during deferred reads survive load and close"
   });
   store.recordPrompt("capricorn");
   const loading = store.load();
-  await new Promise((r) => setImmediate(r));
+  await readStarted;
   store.recordPrompt("capricorn");
   release('{"version":1,"words":[],"pairs":[]}');
   await loading;
@@ -239,12 +356,15 @@ test("legacy lock requires offline cleanup and old writers cannot resume after m
 
 test("a failed atomic replacement releases the lock and retries the observations once", async (t) => {
   const path = await fixture(t);
+  let reads = 0;
   const store = new PersonalDictionaryStore(path, {
     ...options,
-    read: async () => '{"version":1,"words":[],"pairs":[]}',
+    async read() {
+      if (++reads === 2) await mkdir(path);
+      return '{"version":1,"words":[],"pairs":[]}';
+    },
   });
   store.recordPrompt("capricorn");
-  await mkdir(path);
   await assert.rejects(store.persist());
   assert.deepEqual((await readdir(dirname(path))).sort(), [
     "personal-v1.json",
