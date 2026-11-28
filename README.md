@@ -71,7 +71,7 @@ On the first interactive start, the small model's files are downloaded, verified
 [![View in Pi Catalog](assets/pi-catalog.svg)](https://pi.dev/packages/pi-autocomplete) [![Report an Issue](assets/github-issues.svg)](https://github.com/softsock/pi-autocomplete/issues)
 
 <details>
-<summary>Pi compatibility and switching from npm</summary>
+<summary><strong>Pi compatibility and switching from npm</strong></summary>
 
 Both Pi peer packages use `>=1.3.0 <1.8.0`. Pi 1.3.0 is the existing development baseline, and CI also checks installation, discovery, editor rendering, and keybindings on Pi 1.7.0. The upper bound is extended when the next Pi minor passes those checks. Pi supplies both peers when it loads the extension, so they are excluded from the installed extension's dependencies. See [Pi's package documentation](https://docs.pi.dev/latest/packages#declare-dependencies).
 
@@ -120,7 +120,7 @@ To clear the learned dictionary, run the command below. The model's separate rec
 ```
 
 <details>
-<summary>Ranking, language support, and what gets learned</summary>
+<summary><strong>Ranking, language support, and what gets learned</strong></summary>
 
 Ranking takes into account:
 
@@ -140,7 +140,7 @@ Code, paths, slash commands and paste markers are excluded from personal vocabul
 </details>
 
 <details>
-<summary>Storage, permissions, and crash recovery</summary>
+<summary><strong>Storage, permissions, and crash recovery</strong></summary>
 
 The dictionary stores learned words, counts and timestamps, and accepted prefix–word pairs in `dictionary/personal-v1.json` under `~/.pi/agent/ghost-autocomplete` by default. When set, `PI_GHOST_STATE_DIR` replaces that base directory. On Linux and macOS the extension sets `0700` on the dictionary directory and creates new dictionary files, including temporary files, with `0600`. It tightens the permissions of an existing dictionary owned by your account when it opens it. If it cannot safely open the personal dictionary, it reports a warning and other completions remain available. Use a state directory you control. On Windows, access follows the filesystem's inherited ACLs.
 
@@ -211,7 +211,7 @@ The local predictor is implemented as a native Rust module.
 ## 🛠️ Development
 
 <details>
-<summary>Tests, benchmarks, and releases</summary>
+<summary><strong>Tests, benchmarks, and releases</strong></summary>
 
 ```sh
 npm ci --ignore-scripts
