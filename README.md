@@ -46,8 +46,6 @@ The goal: spend less time finishing repetitive words while keeping Pi's usual ed
 
 **Requirements.** Pi 1.3 through 1.7 (stable releases) and Node.js 22.19 or newer. Check your host with `pi --version`.
 
-Both Pi peer packages use `>=1.3.0 <1.8.0`. Pi 1.3.0 is the existing development baseline, and CI also checks installation, discovery, editor rendering, and keybindings on Pi 1.7.0. The upper bound is extended when the next Pi minor passes those checks. Pi supplies both peers when it loads the extension, so they are excluded from the installed extension's dependencies. See [Pi's package documentation](https://docs.pi.dev/latest/packages#declare-dependencies).
-
 **GitHub (stable releases)**
 
 ```sh
@@ -68,13 +66,23 @@ pi install npm:pi-autocomplete
 
 Both methods use prebuilt native packages from npm, so **no Rust toolchain is needed** for normal installation. The GitHub installation also requires access to the npm registry to fetch the appropriate native package.
 
-Switching from npm? Run `pi remove npm:pi-autocomplete` before installing the GitHub source, so Pi does not load the extension twice.
-
 On the first interactive start, the small model's files are downloaded, verified and cached; afterward, inference runs locally. The dictionary keeps working even if the model is unavailable.
 
 [![View in Pi Catalog](assets/pi-catalog.svg)](https://pi.dev/packages/pi-autocomplete) [![Report an Issue](assets/github-issues.svg)](https://github.com/softsock/pi-autocomplete/issues)
 
+<details>
+<summary>Pi compatibility and switching from npm</summary>
+
+Both Pi peer packages use `>=1.3.0 <1.8.0`. Pi 1.3.0 is the existing development baseline, and CI also checks installation, discovery, editor rendering, and keybindings on Pi 1.7.0. The upper bound is extended when the next Pi minor passes those checks. Pi supplies both peers when it loads the extension, so they are excluded from the installed extension's dependencies. See [Pi's package documentation](https://docs.pi.dev/latest/packages#declare-dependencies).
+
+Switching from npm? Run `pi remove npm:pi-autocomplete` before installing the GitHub source, so Pi does not load the extension twice.
+
+</details>
+
 ## ⚙️ How it works
+
+<details>
+<summary>From a typed prefix to a suggestion</summary>
 
 The completion path is roughly:
 
@@ -98,9 +106,24 @@ If the prefix is ambiguous, it falls back to **SmolLM2-135M** running locally on
 
 The model is prepared in the background when an interactive Pi session starts.
 
+</details>
+
 ## 📖 Personal dictionary
 
 #### The plugin can learn vocabulary from the prose you submit and from suggestions you accept.
+
+#### The personal dictionary is stored locally and shared between Pi sessions.
+
+Run `/ghost learning off` to stop learning from new submitted prompts and accepted suggestions while keeping completions available. Previously learned words can still appear in suggestions. This also stops passing new prompts to the local model's separate recent-prompt memory (`memory.json`). The preference persists across restarts and dictionary clearing. Restart any other running Pi instances sharing that state directory to pick up the change. Run `/ghost learning on` to resume learning.
+
+To clear the learned dictionary, run the command below. The model's separate recent-prompt memory remains on disk.
+
+```text
+/ghost dictionary clear
+```
+
+<details>
+<summary>Ranking, language support, and what gets learned</summary>
 
 Ranking takes into account:
 
@@ -108,8 +131,6 @@ Ranking takes into account:
 - your own word frequency
 - how recently you used the word
 - previous acceptances for the same prefix
-
-#### The personal dictionary is stored locally and shared between Pi sessions.
 
 Cyrillic words are learned from submitted prompts and accepted suggestions, just like Latin words. No language selection is needed: dictionary suggestions match the prefix you type, including in mixed English/Cyrillic prompts. Learned words remain available after restarting Pi.
 
@@ -119,19 +140,18 @@ Repeated words inside one submitted prompt count once.
 
 Code, paths, slash commands and paste markers are excluded from personal vocabulary learning.
 
-The dictionary stores learned words, counts and timestamps, and accepted prefix–word pairs in `dictionary/personal-v1.json` under `~/.pi/agent/ghost-autocomplete` by default. When set, `PI_GHOST_STATE_DIR` replaces that base directory. On Linux and macOS the extension sets `0700` on the dictionary directory and creates new dictionary files, including temporary files, with `0600`. It tightens the permissions of an existing dictionary owned by your account when it opens it. If it cannot safely open the personal dictionary, it reports a warning and other completions remain available. Use a state directory you control. On Windows, access follows the filesystem's inherited ACLs.
+</details>
 
-Run `/ghost learning off` to stop learning from new submitted prompts and accepted suggestions while keeping completions available. Previously learned words can still appear in suggestions. This also stops passing new prompts to the local model's separate recent-prompt memory (`memory.json`). The preference persists across restarts and dictionary clearing. Restart any other running Pi instances sharing that state directory to pick up the change. Run `/ghost learning on` to resume learning.
+<details>
+<summary>Storage, permissions, and crash recovery</summary>
+
+The dictionary stores learned words, counts and timestamps, and accepted prefix–word pairs in `dictionary/personal-v1.json` under `~/.pi/agent/ghost-autocomplete` by default. When set, `PI_GHOST_STATE_DIR` replaces that base directory. On Linux and macOS the extension sets `0700` on the dictionary directory and creates new dictionary files, including temporary files, with `0600`. It tightens the permissions of an existing dictionary owned by your account when it opens it. If it cannot safely open the personal dictionary, it reports a warning and other completions remain available. Use a state directory you control. On Windows, access follows the filesystem's inherited ACLs.
 
 Pi can resume local dictionary writes after a crash once the previous lock owner is gone. Share the dictionary between sessions running in the same OS instance. Words still waiting to be saved at the time of the crash may be lost.
 
 If an upgrade reports an empty legacy `personal-v1.json.lock` directory, close all Pi sessions using that dictionary, remove the empty directory at the path in the warning, and restart Pi. Keep `personal-v1.json`, which contains the saved vocabulary. The current version creates an empty `.lock` file to prevent older versions from writing concurrently. To roll back, close all Pi sessions and remove that empty file before starting the older version.
 
-To clear the learned dictionary, run the command below. The model's separate recent-prompt memory remains on disk.
-
-```text
-/ghost dictionary clear
-```
+</details>
 
 ## ⌨️ Controls
 
@@ -193,6 +213,9 @@ The local predictor is implemented as a native Rust module.
 
 ## 🛠️ Development
 
+<details>
+<summary>Tests, benchmarks, and releases</summary>
+
 ```sh
 npm ci --ignore-scripts
 npm test
@@ -208,6 +231,8 @@ calls separately. To compare revisions, run the same script in both checkouts
 with the same Node and Pi versions.
 
 Release and packaging details are documented in [`docs/releasing.md`](docs/releasing.md).
+
+</details>
 
 ## 🙏 Credits
 
