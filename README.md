@@ -210,9 +210,6 @@ The local predictor is implemented as a native Rust module.
 
 ## 🛠️ Development
 
-<details>
-<summary><strong>Tests, benchmarks, and releases</strong></summary>
-
 ```sh
 npm ci --ignore-scripts
 npm test
@@ -228,8 +225,6 @@ calls separately. To compare revisions, run the same script in both checkouts
 with the same Node and Pi versions.
 
 Release and packaging details are documented in [`docs/releasing.md`](docs/releasing.md).
-
-</details>
 
 ## 🙏 Credits
 
