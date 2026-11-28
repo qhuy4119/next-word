@@ -72,7 +72,9 @@ Switching from npm? Run `pi remove npm:pi-autocomplete` before installing the Gi
 
 On the first interactive start, the small model's files are downloaded, verified and cached; afterward, inference runs locally. The dictionary keeps working even if the model is unavailable.
 
-[View package in the Pi catalog](https://pi.dev/packages/pi-autocomplete) · [Report a bug or suggest an improvement](https://github.com/softsock/pi-autocomplete/issues)
+| [View package in the Pi catalog](https://pi.dev/packages/pi-autocomplete) | [Report a bug or suggest an improvement](https://github.com/softsock/pi-autocomplete/issues) |
+| :---: | :---: |
+| [![Pi package catalog](assets/pi-catalog.svg)](https://pi.dev/packages/pi-autocomplete) | [![GitHub Issues for pi-autocomplete](assets/github-issues.svg)](https://github.com/softsock/pi-autocomplete/issues) |
 
 ## ⚙️ How it works
 
