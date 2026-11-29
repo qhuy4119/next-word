@@ -1,3 +1,6 @@
+export const ACCEPTANCE_WEIGHT = 3;
+export const MAX_DICTIONARY_COUNT = 1e9;
+
 export const DEFAULT_DICTIONARY_POLICY = {
   minPrefix: 3,
   minScore: 1,

@@ -12,9 +12,11 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+  CombinedAutocompleteProvider,
   ProcessTerminal,
   TuiMainScreen,
   setKeybindings,
+  type AutocompleteProvider,
 } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import {
@@ -78,9 +80,18 @@ test("Pi dictionary learns before model ready and honors learning off across res
     );
   let extension = await openExtension();
   let factory: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0];
+  let autocomplete: AutocompleteProvider = new CombinedAutocompleteProvider(
+    [...extension.commands.values()],
+    dir,
+  );
   const ctx = {
     mode: "tui",
     ui: {
+      addAutocompleteProvider: (
+        wrap: Parameters<ExtensionContext["ui"]["addAutocompleteProvider"]>[0],
+      ) => {
+        autocomplete = wrap(autocomplete);
+      },
       getEditorComponent: () => factory,
       setEditorComponent: (f: typeof factory) => {
         factory = f;
@@ -96,8 +107,36 @@ test("Pi dictionary learns before model ready and honors learning off across res
     for (const h of extension.handlers.get(name) ?? []) await h(event, ctx);
   };
   const command = (text: string) =>
-    extension.commands.get("ghost")!.handler(text, ctx as never);
+    extension.commands.get("autocomplete")!.handler(text, ctx as never);
+  const complete = extension.commands.get("autocomplete")!.getArgumentCompletions!;
+  const actions = await complete("");
+  assert.deepEqual(
+    actions?.map(({ value }) => value).sort(),
+    [
+      "dictionary", "dictionary clear", "learning off", "learning on",
+      "off", "on", "retry", "status",
+    ],
+  );
+  assert.deepEqual(
+    (await complete("learning   of"))?.map(({ value }) => value),
+    ["learning off"],
+  );
+  assert.deepEqual(
+    (await complete("dictionary "))?.map(({ value }) => value),
+    ["dictionary clear"],
+  );
+  assert.equal(await complete("unknown"), null);
+  const alias = (name: string, args = "") =>
+    extension.commands.get(`autocomplete-${name}`)!.handler(args, ctx as never);
+  for (const { value } of actions!)
+    assert.ok(extension.commands.has(`autocomplete-${value.replaceAll(" ", "-")}`));
   await emit("session_start");
+  assert.equal(autocomplete.shouldTriggerFileCompletion?.(["/autocomplete "], 0, "/autocomplete ".length), true);
+  const forced = await autocomplete.getSuggestions(["/autocomplete sta"], 0, "/autocomplete sta".length, {
+    force: true,
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(forced?.items.map(({ value }) => value), ["status"]);
   assert.equal(preparations, 1);
   await dictionary.load();
   initTheme("dark", false);
@@ -132,7 +171,7 @@ test("Pi dictionary learns before model ready and honors learning off across res
     /dictionary ready.*model preparing.*learning on/,
   );
   const originalFactory = factory;
-  await command("learning off");
+  await alias("learning-off");
   assert.equal(factory, originalFactory);
   const submit = (text: string) => emit("input", { ...event, text });
   await submit("octopus");
@@ -164,7 +203,10 @@ test("Pi dictionary learns before model ready and honors learning off across res
   assert.equal(dictionary.lookup("rhino"), undefined);
   await dictionary.persist();
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), saved);
-  await command("dictionary clear");
+  await alias("dictionary", "clear");
+  assert.match(messages.pop()!, /Usage: \/autocomplete-dictionary$/);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), saved);
+  await alias("dictionary-clear");
   assert.equal(dictionary.lookup("capric"), undefined);
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
     version: 1,

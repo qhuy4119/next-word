@@ -111,12 +111,20 @@ The model is prepared in the background when an interactive Pi session starts.
 
 #### The personal dictionary is stored locally and shared between Pi sessions.
 
-Run `/ghost learning off` to stop learning from new submitted prompts and accepted suggestions while keeping completions available. Previously learned words can still appear in suggestions. This also stops passing new prompts to the local model's separate recent-prompt memory (`memory.json`). The preference persists across restarts and dictionary clearing. Restart any other running Pi instances sharing that state directory to pick up the change. Run `/ghost learning on` to resume learning.
+Run `/autocomplete learning off` to stop learning from new submitted prompts and accepted suggestions while keeping completions available. Previously learned words can still appear in suggestions. This also stops passing new prompts to the local model's separate recent-prompt memory (`memory.json`). The preference persists across restarts and dictionary clearing. Restart any other running Pi instances sharing that state directory to pick up the change. Run `/autocomplete learning on` to resume learning.
 
-To clear the learned dictionary, run the command below. The model's separate recent-prompt memory remains on disk.
+Open `/autocomplete dictionary` to browse learned words in order of recent usage and suggestion acceptances. Each word shows how many submitted prompts contained it. Counts marked `~` include an estimate from older dictionary data. Use the arrow keys to move between words, `/` to search, and `Delete` to forget the selected word and its acceptance history. It can be learned again while learning is on. Another open Pi session may still have the word in memory or save earlier observations that it had buffered.
+
+![Pi personal dictionary showing example words and their usage counts](assets/personal-dictionary.png)
+
+Press `E` to export the full personal dictionary and its statistics to a new JSON file, or `I` to import it. Relative paths start from the Pi session's working directory. Import adds missing words and prefix entries and preserves existing statistics. Backups contain your learned vocabulary, so store them somewhere private. On Windows, the backup inherits the destination folder's access permissions. The menu also works while Ghost or learning is off.
+
+The menu shows total recorded word uses, including an anonymous count for words that were forgotten or removed when the dictionary reached capacity. A `~` marks a total that includes estimates. The anonymous count stays in the local dictionary and is excluded from backups.
+
+To clear the learned dictionary and reset its total, run the command below. The model's separate recent-prompt memory remains on disk.
 
 ```text
-/ghost dictionary clear
+/autocomplete dictionary clear
 ```
 
 <details>
@@ -165,19 +173,35 @@ Pi's own slash commands and file completion keep priority.
 
 ## 📟 Commands
 
+Type `/autocomplete-` and press Tab to find a direct command. You can also type `/autocomplete ` and press Tab to complete an action.
+
 ```text
-/ghost on
-/ghost off
-/ghost status
-/ghost retry
-/ghost learning off
-/ghost learning on
-/ghost dictionary clear
+/autocomplete-status
+/autocomplete-on
+/autocomplete-off
+/autocomplete-retry
+/autocomplete-learning-on
+/autocomplete-learning-off
+/autocomplete-dictionary
+/autocomplete-dictionary-clear
 ```
 
-`/ghost status` reports dictionary readiness, model readiness, and whether learning is on.
+The same actions are available under `/autocomplete`.
 
-`/ghost retry` retries predictor initialization after a failure.
+```text
+/autocomplete on
+/autocomplete off
+/autocomplete status
+/autocomplete retry
+/autocomplete learning off
+/autocomplete learning on
+/autocomplete dictionary
+/autocomplete dictionary clear
+```
+
+`/autocomplete status` reports dictionary readiness, model readiness, and whether learning is on.
+
+`/autocomplete retry` retries predictor initialization after a failure.
 
 ## 🛰️ Local model
 

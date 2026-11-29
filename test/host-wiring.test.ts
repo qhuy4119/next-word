@@ -116,7 +116,7 @@ for (const outcome of ["ready", "failure"] as const) {
       assert.ok(factory);
       assert.equal(preparations, 1);
       assert.deepEqual(footerStatuses, []);
-      await extension.commands.get("ghost")!.handler("status", ctx as never);
+      await extension.commands.get("autocomplete")!.handler("status", ctx as never);
       assert.match(
         notifications.pop()!,
         /^Ghost: dictionary (loading|ready); model preparing model; learning on$/,
@@ -128,8 +128,8 @@ for (const outcome of ["ready", "failure"] as const) {
       assert.equal(completions, 0);
       assert.equal(notifications.length, outcome === "ready" ? 0 : 1);
       if (outcome === "failure")
-        assert.match(notifications[0], /offline.*\/ghost retry/);
-      await extension.commands.get("ghost")!.handler("status", ctx as never);
+        assert.match(notifications[0], /offline.*\/autocomplete retry/);
+      await extension.commands.get("autocomplete")!.handler("status", ctx as never);
       assert.match(
         notifications.pop()!,
         outcome === "ready"
@@ -212,7 +212,8 @@ test("host extension loader and registered handlers stay inert in RPC, switch an
   );
   assert.deepEqual(loaded.errors, []);
   const extension = loaded.extensions[0];
-  assert.ok(extension.commands.has("ghost"));
+  assert.ok(extension.commands.has("autocomplete"));
+  assert.equal(extension.commands.has("ghost"), false);
   let factory: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0];
   let installed = 0;
   const ui = {
