@@ -3,6 +3,7 @@ import type { PredictorOptions } from "./native/types.ts";
 export interface RuntimeDependencies {
   prepare(signal: AbortSignal): Promise<string>;
   load(options: PredictorOptions): Predictor;
+  canComplete?(): boolean;
   onReady?(): void;
 }
 export class LazyPredictor implements Predictor {
@@ -43,7 +44,9 @@ export class LazyPredictor implements Predictor {
     await this.get();
   }
   async complete(before: string, prefix: string): Promise<Suggestion | null> {
-    return (await this.get()).complete(before, prefix);
+    const engine = await this.get();
+    if (this.closed || this.dependencies.canComplete?.() === false) return null;
+    return engine.complete(before, prefix);
   }
   async observe(prompts: string[]) {
     if (this.closed) return;

@@ -119,7 +119,7 @@ for (const outcome of ["ready", "failure"] as const) {
       await extension.commands.get("autocomplete")!.handler("status", ctx as never);
       assert.match(
         notifications.pop()!,
-        /^Ghost: dictionary (loading|ready); model preparing model; learning on$/,
+        /^Ghost: on; dictionary on \((loading|ready)\); model on \(preparing model\); learning on$/,
       );
       if (outcome === "ready") finish("model");
       else reject(new Error("offline"));
@@ -133,8 +133,8 @@ for (const outcome of ["ready", "failure"] as const) {
       assert.match(
         notifications.pop()!,
         outcome === "ready"
-          ? /^Ghost: dictionary (loading|ready); model ready; learning on$/
-          : /^Ghost: dictionary (loading|ready); model unavailable: offline; learning on$/,
+          ? /^Ghost: on; dictionary on \((loading|ready)\); model on \(ready\); learning on$/
+          : /^Ghost: on; dictionary on \((loading|ready)\); model on \(unavailable: offline\); learning on$/,
       );
     } finally {
       finish?.("model");

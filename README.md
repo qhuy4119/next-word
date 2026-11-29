@@ -190,7 +190,13 @@ Type `/autocomplete-` and press `Tab` to browse commands.
 | `/autocomplete-learning-on` | Enable vocabulary learning |
 | `/autocomplete-learning-off` | Disable vocabulary learning |
 | `/autocomplete-dictionary` | Open the personal dictionary |
+| `/autocomplete-dictionary-on` | Enable suggestions from the bundled and personal dictionaries |
+| `/autocomplete-dictionary-off` | Disable dictionary suggestions |
 | `/autocomplete-dictionary-clear` | Clear the personal dictionary and reset its total |
+| `/autocomplete-model-on` | Enable local model suggestions |
+| `/autocomplete-model-off` | Disable local model suggestions |
+
+Source switches apply to the current Pi process. Vocabulary learning and model preparation are controlled separately.
 
 ## 🛰️ Local model
 

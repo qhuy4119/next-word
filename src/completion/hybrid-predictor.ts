@@ -6,6 +6,7 @@ export class HybridPredictor implements Predictor {
   private dictionary: PersonalDictionaryStore;
   private diagnostic: (message: string) => void;
   private learningEnabled: () => boolean;
+  private readonly sources: { dictionary: boolean; model: boolean };
   private startup?: Promise<void>;
   private closing?: Promise<void>;
   private closed = false;
@@ -17,11 +18,13 @@ export class HybridPredictor implements Predictor {
     dictionary: PersonalDictionaryStore,
     diagnostic = (_message: string) => {},
     learningEnabled = () => true,
+    sources = { dictionary: true, model: true },
   ) {
     this.model = model;
     this.dictionary = dictionary;
     this.diagnostic = diagnostic;
     this.learningEnabled = learningEnabled;
+    this.sources = sources;
   }
   get dictionaryStatus(): string {
     return this.dictionaryFailed ? "unavailable" : this.dictionary.status;
@@ -53,7 +56,7 @@ export class HybridPredictor implements Predictor {
     return this.startup;
   }
   fastComplete(_before: string, prefix: string): Suggestion | undefined {
-    if (this.closed || this.dictionaryFailed) return;
+    if (this.closed || this.dictionaryFailed || !this.sources.dictionary) return;
     return this.dictionary.lookup(prefix);
   }
   async complete(before: string, prefix: string): Promise<Suggestion | null> {
@@ -65,7 +68,7 @@ export class HybridPredictor implements Predictor {
     before: string,
     prefix: string,
   ): Promise<Suggestion | null> {
-    if (this.closed || this.modelFailed) return null;
+    if (this.closed || this.modelFailed || !this.sources.model) return null;
     try {
       return await this.model.complete(before, prefix);
     } catch (e) {
