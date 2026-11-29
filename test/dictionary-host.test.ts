@@ -40,9 +40,9 @@ test("Pi dictionary learns before model ready and honors learning off across res
   const observedPrompts: string[] = [];
   const model: Predictor = {
     async ready() {},
-    async complete() {
+    async complete(_before, prefix) {
       completions++;
-      return null;
+      return prefix === "capric" ? { suffix: "es", confidence: 1 } : null;
     },
     async observe(prompts) {
       observedPrompts.push(...prompts);
@@ -113,8 +113,9 @@ test("Pi dictionary learns before model ready and honors learning off across res
   assert.deepEqual(
     actions?.map(({ value }) => value).sort(),
     [
-      "dictionary", "dictionary clear", "learning off", "learning on",
-      "off", "on", "retry", "status",
+      "dictionary", "dictionary clear", "dictionary off", "dictionary on",
+      "learning off", "learning on", "model off", "model on", "off", "on",
+      "retry", "status",
     ],
   );
   assert.deepEqual(
@@ -123,7 +124,7 @@ test("Pi dictionary learns before model ready and honors learning off across res
   );
   assert.deepEqual(
     (await complete("dictionary "))?.map(({ value }) => value),
-    ["dictionary clear"],
+    ["dictionary on", "dictionary off", "dictionary clear"],
   );
   assert.equal(await complete("unknown"), null);
   const alias = (name: string, args = "") =>
@@ -146,14 +147,36 @@ test("Pi dictionary learns before model ready and honors learning off across res
   tui.requestRender = () => {};
   const keys = new KeybindingsManager();
   setKeybindings(keys);
-  const accept = (prefix: string, word: string) => {
+  const editorFor = (prefix: string) => {
     const editor = factory!(tui, getEditorTheme(), keys) as GhostTextEditor;
     editor.focused = true;
     editor.setText(prefix);
     editor.render(80);
+    return editor;
+  };
+  const accept = (prefix: string, word: string) => {
+    const editor = editorFor(prefix);
     editor.handleInput("\t");
     assert.equal(editor.getText(), word);
   };
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  for (const source of ["dictionary", "model"]) {
+    const prefix = `/autocomplete-${source}-o`;
+    const suggestions = await autocomplete.getSuggestions([prefix], 0, prefix.length, {
+      force: false,
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(
+      suggestions?.items.map(({ value }) => value).sort(),
+      [`autocomplete-${source}-off`, `autocomplete-${source}-on`],
+    );
+    const editor = editorFor(prefix + "f");
+    editor.setAutocompleteProvider(autocomplete);
+    editor.handleInput("\t");
+    await tick();
+    if (editor.isShowingAutocomplete()) editor.handleInput("\t");
+    assert.equal(editor.getText().trimEnd(), `/autocomplete-${source}-off`);
+  }
   accept("becau", "because");
   assert.equal(completions, 0);
   const event = { type: "input", source: "interactive", text: "capricorn" };
@@ -168,7 +191,7 @@ test("Pi dictionary learns before model ready and honors learning off across res
   await command("status");
   assert.match(
     messages.pop()!,
-    /dictionary ready.*model preparing.*learning on/,
+    /dictionary on \(ready\).*model on \(preparing model\).*learning on/,
   );
   const originalFactory = factory;
   await alias("learning-off");
@@ -196,8 +219,38 @@ test("Pi dictionary learns before model ready and honors learning off across res
   await emit("session_start");
   await dictionary.load();
   await command("status");
-  assert.match(messages.pop()!, /dictionary ready.*learning off/);
+  assert.match(messages.pop()!, /dictionary on \(ready\).*learning off/);
+  const previousCompletions = completions;
+  const editor = editorFor("capric");
+  assert.match(editor.render(80).join("\n"), /orn/);
+  await alias("dictionary-off");
+  assert.doesNotMatch(editor.render(80).join("\n"), /orn/);
+  await alias("model-off");
+  await alias("status");
+  assert.match(messages.pop()!, /dictionary off; model off; learning off/);
+  finish("model");
+  await tick();
+  assert.equal(completions, previousCompletions);
+  editor.render(80);
+  await tick();
+  assert.equal(completions, previousCompletions);
+  await alias("model-on");
+  await alias("status");
+  assert.match(messages.pop()!, /dictionary off; model on \(ready\)/);
+  editor.render(80);
+  await tick();
+  assert.equal(completions, previousCompletions + 1);
+  editor.render(80);
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "caprices");
+  await alias("model-off");
+  await alias("dictionary-on");
+  await alias("status");
+  assert.match(messages.pop()!, /dictionary on \(ready\); model off/);
+  accept("becau", "because");
   accept("capric", "capricorn");
+  assert.equal(completions, previousCompletions + 1);
+  await alias("model-on");
   await submit("rhinoceros");
   await submit("rhinoceros");
   assert.equal(dictionary.lookup("rhino"), undefined);

@@ -28,7 +28,11 @@ const autocompleteActions = [
   ["learning on", "Enable personal vocabulary learning"],
   ["learning off", "Disable personal vocabulary learning"],
   ["dictionary", "Open the personal dictionary"],
+  ["dictionary on", "Enable dictionary suggestions"],
+  ["dictionary off", "Disable dictionary suggestions"],
   ["dictionary clear", "Clear the personal dictionary and its usage history"],
+  ["model on", "Enable local model suggestions"],
+  ["model off", "Disable local model suggestions"],
 ] as const;
 
 const normalizeAction = (args: string) =>
@@ -61,6 +65,7 @@ export default function ghostAutocomplete(
     );
   }
   let enabled = true;
+  const sources = { dictionary: true, model: true };
   let learningEnabled = false;
   let learningPreference: Promise<void> | undefined;
   let dictionary: PersonalDictionaryStore | undefined;
@@ -193,6 +198,7 @@ export default function ghostAutocomplete(
           return model;
         },
         load: services.load,
+        canComplete: () => sources.model,
         onReady() {
           assertOwned();
           status = "ready";
@@ -213,6 +219,7 @@ export default function ghostAutocomplete(
       dictionary,
       diagnostic,
       () => learningEnabled,
+      sources,
     );
     controller = new GhostController(
       runtime,
@@ -310,12 +317,27 @@ export default function ghostAutocomplete(
       const action = normalizeAction(args).trimEnd() || "status";
       if (action === "status") {
         await loadLearningPreference(ctx);
-        const model =
+        const modelStatus =
           runtime?.modelStatus === "loading" ? status : runtime?.modelStatus;
+        const dictionary = sources.dictionary
+          ? `on (${runtime?.dictionaryStatus ?? "inactive"})`
+          : "off";
+        const model = sources.model ? `on (${modelStatus ?? "inactive"})` : "off";
         ctx.ui.notify(
-          `Ghost: ${enabled && runtime ? `dictionary ${runtime.dictionaryStatus}; model ${model}` : "off"}; learning ${learningEnabled ? "on" : "off"}`,
+          `Ghost: ${enabled && runtime ? "on" : "off"}; dictionary ${dictionary}; model ${model}; learning ${learningEnabled ? "on" : "off"}`,
           "info",
         );
+        return;
+      }
+      const sourceAction = /^(dictionary|model) (on|off)$/.exec(action);
+      if (sourceAction) {
+        const source = sourceAction[1] === "model" ? "model" : "dictionary";
+        const next = sourceAction[2] === "on";
+        if (sources[source] !== next) {
+          sources[source] = next;
+          controller?.reset();
+        }
+        ctx.ui.notify(`Ghost ${source} suggestions ${sourceAction[2]}`, "info");
         return;
       }
       if (action === "learning on" || action === "learning off") {
