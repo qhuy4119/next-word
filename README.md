@@ -68,7 +68,16 @@ Both methods use prebuilt native packages from npm, so **no Rust toolchain is ne
 
 On the first interactive start, the small model's files are downloaded, verified and cached; afterward, inference runs locally. The dictionary keeps working even if the model is unavailable.
 
-[<img src="assets/pi-catalog.png" width="20" height="20" align="middle" alt=""> View in Pi Catalog](https://pi.dev/packages/pi-autocomplete) &nbsp;·&nbsp; [<img src="assets/github-issues.png" width="20" height="20" align="middle" alt=""> Report an Issue](https://github.com/softsock/pi-autocomplete/issues)
+<p>
+  <a href="https://pi.dev/packages/pi-autocomplete"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/pi-catalog-dark.png">
+    <img src="assets/pi-catalog.png" width="152" height="24" alt="View in Pi Catalog">
+  </picture></a>&nbsp;&nbsp;
+  <a href="https://github.com/softsock/pi-autocomplete/issues"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github-issues-dark.png">
+    <img src="assets/github-issues.png" width="135" height="24" alt="Report an Issue">
+  </picture></a>
+</p>
 
 <details>
 <summary><strong>Pi compatibility and switching from npm</strong></summary>
