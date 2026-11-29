@@ -103,32 +103,18 @@ If the prefix is ambiguous, it falls back to **SmolLM2-135M** running locally on
 
 The model is prepared in the background when an interactive Pi session starts.
 
-</details>
-
 ## 📖 Personal dictionary
 
-#### The plugin can learn vocabulary from the prose you submit and from suggestions you accept.
+The personal dictionary learns from submitted prose and accepted suggestions. It is stored locally and shared between Pi sessions.
 
-#### The personal dictionary is stored locally and shared between Pi sessions.
-
-Run `/autocomplete learning off` to stop learning from new submitted prompts and accepted suggestions while keeping completions available. Previously learned words can still appear in suggestions. This also stops passing new prompts to the local model's separate recent-prompt memory (`memory.json`). The preference persists across restarts and dictionary clearing. Restart any other running Pi instances sharing that state directory to pick up the change. Run `/autocomplete learning on` to resume learning.
-
-Open `/autocomplete dictionary` to browse learned words in order of recent usage and suggestion acceptances. Each word shows how many submitted prompts contained it. Counts marked `~` include an estimate from older dictionary data. Use the arrow keys to move between words, `/` to search, and `Delete` to forget the selected word and its acceptance history. It can be learned again while learning is on. Another open Pi session may still have the word in memory or save earlier observations that it had buffered.
+Run `/autocomplete-dictionary` to browse words and usage counts. Use the arrow keys to move, `/` to search, and `Delete` to forget a word.
 
 ![Pi personal dictionary showing example words and their usage counts](assets/personal-dictionary.png)
 
-Press `E` to export the full personal dictionary and its statistics to a new JSON file, or `I` to import it. Relative paths start from the Pi session's working directory. Import adds missing words and prefix entries and preserves existing statistics. Backups contain your learned vocabulary, so store them somewhere private. On Windows, the backup inherits the destination folder's access permissions. The menu also works while Ghost or learning is off.
-
-The menu shows total recorded word uses, including an anonymous count for words that were forgotten or removed when the dictionary reached capacity. A `~` marks a total that includes estimates. The anonymous count stays in the local dictionary and is excluded from backups.
-
-To clear the learned dictionary and reset its total, run the command below. The model's separate recent-prompt memory remains on disk.
-
-```text
-/autocomplete dictionary clear
-```
-
 <details>
-<summary><strong>Ranking, language support, and what gets learned</strong></summary>
+<summary><strong>Learning, ranking, and usage counts</strong></summary>
+
+Run `/autocomplete-learning-off` to stop learning while keeping completions available. Previously learned words can still appear in suggestions. Turning learning off also stops updates to the local model's separate recent-prompt memory (`memory.json`). The preference survives restarts and dictionary clearing. Restart other Pi instances sharing the dictionary to apply changes. Run `/autocomplete-learning-on` to resume learning.
 
 Ranking takes into account:
 
@@ -141,9 +127,20 @@ Cyrillic words are learned from submitted prompts and accepted suggestions, just
 
 There is no bundled Cyrillic dictionary. A personal word normally needs to appear in at least two submitted prompts, or be accepted as a suggestion, before it can be suggested; ambiguous prefixes may still produce no dictionary suggestion.
 
-Repeated words inside one submitted prompt count once.
+Each word counts once per submitted prompt. A `~` marks counts that include estimates from older data. Total usage includes an anonymous count for words that were forgotten or removed at capacity. `/autocomplete-dictionary-clear` resets the dictionary and its total. The local model's separate recent-prompt memory remains on disk.
+
+Forgetting a word removes its acceptance history too. It can be learned again while learning is on. Another Pi session may still have the word in memory or save earlier observations it had buffered.
 
 Code, paths, slash commands and paste markers are excluded from personal vocabulary learning.
+
+</details>
+
+<details>
+<summary><strong>Import and export</strong></summary>
+
+In the dictionary menu, press `E` to export words and their statistics to a new JSON file or `I` to import a backup. The menu also works while autocomplete or learning is off. Relative paths start from the Pi session's working directory.
+
+Import adds missing words and prefix entries while preserving existing statistics. The anonymous count for removed words stays local. Backups contain your learned vocabulary, so store them somewhere private. On Windows, backup permissions follow the destination folder.
 
 </details>
 
@@ -173,35 +170,18 @@ Pi's own slash commands and file completion keep priority.
 
 ## 📟 Commands
 
-Type `/autocomplete-` and press Tab to find a direct command. You can also type `/autocomplete ` and press Tab to complete an action.
+Type `/autocomplete-` and press `Tab` to browse commands.
 
-```text
-/autocomplete-status
-/autocomplete-on
-/autocomplete-off
-/autocomplete-retry
-/autocomplete-learning-on
-/autocomplete-learning-off
-/autocomplete-dictionary
-/autocomplete-dictionary-clear
-```
-
-The same actions are available under `/autocomplete`.
-
-```text
-/autocomplete on
-/autocomplete off
-/autocomplete status
-/autocomplete retry
-/autocomplete learning off
-/autocomplete learning on
-/autocomplete dictionary
-/autocomplete dictionary clear
-```
-
-`/autocomplete status` reports dictionary readiness, model readiness, and whether learning is on.
-
-`/autocomplete retry` retries predictor initialization after a failure.
+| Command | Action |
+|---|---|
+| `/autocomplete-status` | Show dictionary, model, and learning status |
+| `/autocomplete-on` | Enable autocomplete |
+| `/autocomplete-off` | Disable autocomplete |
+| `/autocomplete-retry` | Retry predictor initialization |
+| `/autocomplete-learning-on` | Enable vocabulary learning |
+| `/autocomplete-learning-off` | Disable vocabulary learning |
+| `/autocomplete-dictionary` | Open the personal dictionary |
+| `/autocomplete-dictionary-clear` | Clear the personal dictionary and reset its total |
 
 ## 🛰️ Local model
 
