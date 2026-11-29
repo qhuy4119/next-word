@@ -6,7 +6,9 @@ import {
 } from "../completion/prose-gate.ts";
 import type { Suggestion } from "../completion/types.ts";
 import {
+  ACCEPTANCE_WEIGHT,
   DEFAULT_DICTIONARY_POLICY as defaults,
+  MAX_DICTIONARY_COUNT,
   decay,
   lexical,
 } from "./ranking.ts";
@@ -14,6 +16,8 @@ import {
 export interface WordStats {
   word: string;
   promptCount: number;
+  useCount?: number;
+  usesEstimated?: true;
   updatedAt: number;
 }
 export interface PrefixStats {
@@ -25,15 +29,42 @@ export interface PrefixStats {
 export interface DictionaryState {
   words: WordStats[];
   pairs: PrefixStats[];
+  archivedUsage?: Usage;
+}
+type Usage = Readonly<{ count: number; estimated?: true }>;
+
+export function wordUsage({
+  useCount,
+  promptCount,
+  usesEstimated,
+}: WordStats): Usage {
+  return {
+    count: useCount ?? Math.round(promptCount),
+    ...(useCount === undefined || usesEstimated ? { estimated: true } : {}),
+  };
+}
+
+export function totalUsage(
+  words: readonly WordStats[],
+  archived: Usage = { count: 0 },
+): Usage {
+  let { count, estimated } = archived;
+  for (const word of words) {
+    const usage = wordUsage(word);
+    if (usage.estimated || count > Number.MAX_SAFE_INTEGER - usage.count)
+      estimated = true;
+    count = Math.min(Number.MAX_SAFE_INTEGER, count + usage.count);
+  }
+  return { count, ...(estimated ? { estimated } : {}) };
 }
 export type CommonWords = readonly (readonly [string, number])[];
 export const normalizeWord = (word: string) =>
-  word.normalize("NFC").replaceAll("’", "'").toLowerCase();
+  word.normalize("NFC").replaceAll("’", "'").toLowerCase().normalize("NFC");
 export const validWord = (word: string) =>
   /^[\p{L}\p{M}]+(?:'[\p{L}\p{M}]+)*$/u.test(word) &&
   [...word].length >= 2 &&
   [...word].length <= 64;
-const pairKey = (prefix: string, word: string) => `${prefix}\0${word}`;
+export const pairKey = (prefix: string, word: string) => `${prefix}\0${word}`;
 
 export function wordsFromPrompt(text: string): string[] {
   if (text.length > 20_000 || text.includes("[paste #")) return [];
@@ -62,6 +93,7 @@ export class DictionaryIndex {
   private common = new Map<string, number>();
   private words = new Map<string, WordStats>();
   private pairs = new Map<string, PrefixStats>();
+  private archivedUsage?: Usage;
   private keys: string[] = [];
   private pairsByPrefix = new Map<string, Map<string, PrefixStats>>();
   private dirty = true;
@@ -85,6 +117,7 @@ export class DictionaryIndex {
   }
 
   replace(state: DictionaryState): void {
+    this.archivedUsage = state.archivedUsage;
     this.words = new Map(state.words.map((w) => [w.word, { ...w }]));
     this.pairs = new Map(
       state.pairs.map((p) => [pairKey(p.prefix, p.word), { ...p }]),
@@ -101,11 +134,18 @@ export class DictionaryIndex {
       if (!validWord(word)) continue;
       const old = this.words.get(word);
       const at = Math.max(now, old?.updatedAt ?? now);
+      const usage = old ? wordUsage(old) : { count: 0 };
       this.words.set(word, {
         word,
-        promptCount:
+        useCount: Math.min(Number.MAX_SAFE_INTEGER, usage.count + 1),
+        ...(usage.estimated || usage.count === Number.MAX_SAFE_INTEGER
+          ? { usesEstimated: true }
+          : {}),
+        promptCount: Math.min(
+          MAX_DICTIONARY_COUNT,
           (old ? decay(old.promptCount, old.updatedAt, at) : 0) +
-          decay(1, now, at),
+            decay(1, now, at),
+        ),
         updatedAt: at,
       });
     }
@@ -123,13 +163,20 @@ export class DictionaryIndex {
     this.pairs.set(key, {
       prefix,
       word,
-      acceptCount:
+      acceptCount: Math.min(
+        MAX_DICTIONARY_COUNT,
         (old ? decay(old.acceptCount, old.updatedAt, at) : 0) +
-        decay(1, now, at),
+          decay(1, now, at),
+      ),
       updatedAt: at,
     });
     if (!this.words.has(word))
-      this.words.set(word, { word, promptCount: 0, updatedAt: now });
+      this.words.set(word, {
+        word,
+        promptCount: 0,
+        useCount: 0,
+        updatedAt: now,
+      });
     this.invalidate();
     this.prune(now);
   }
@@ -161,12 +208,16 @@ export class DictionaryIndex {
         accepts.set(
           p.word,
           (accepts.get(p.word) ?? 0) +
-            3 * decay(p.acceptCount, p.updatedAt, now),
+            ACCEPTANCE_WEIGHT * decay(p.acceptCount, p.updatedAt, now),
         );
       const score = (w: WordStats) =>
         decay(w.promptCount, w.updatedAt, now) + (accepts.get(w.word) ?? 0);
       const words = [...this.words.values()].sort(
         (a, b) => score(b) - score(a) || lexical(a.word, b.word),
+      );
+      this.archivedUsage = totalUsage(
+        words.slice(this.policy.maxWords),
+        this.archivedUsage,
       );
       this.words = new Map(
         words.slice(0, this.policy.maxWords).map((w) => [w.word, w]),
@@ -179,6 +230,7 @@ export class DictionaryIndex {
   snapshot(now: number): DictionaryState {
     this.prune(now);
     return {
+      ...(this.archivedUsage ? { archivedUsage: this.archivedUsage } : {}),
       words: [...this.words.values()].map((w) => ({ ...w })),
       pairs: [...this.pairs.values()].map((p) => ({ ...p })),
     };
@@ -248,7 +300,7 @@ export class DictionaryIndex {
         ? decay(personal.promptCount, personal.updatedAt, now)
         : 0;
       const accepted = pair ? decay(pair.acceptCount, pair.updatedAt, now) : 0;
-      const score = common * 1e6 + count + 3 * accepted;
+      const score = common * 1e6 + count + ACCEPTANCE_WEIGHT * accepted;
       // One observation never exceeds 1; two recent observations decay slightly below 2.
       const supported =
         common >= policy.minCommonFrequency || count > 1 || accepted > 0;

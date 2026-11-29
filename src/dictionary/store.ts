@@ -1,17 +1,33 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   DictionaryIndex,
   normalizeWord,
+  pairKey,
+  totalUsage,
   validWord,
   wordsFromPrompt,
   type CommonWords,
   type DictionaryState,
-  type WordStats,
-  type PrefixStats,
 } from "./lexicon.ts";
+import {
+  checkCapacity,
+  decodeDictionary,
+  encodeDictionary,
+  invalidDictionary,
+  readDictionaryBackup,
+  writeDictionaryBackup,
+} from "./transfer.ts";
 import { acquireDictionaryLock } from "./lock.ts";
 import type { Suggestion } from "../completion/types.ts";
 
@@ -66,7 +82,7 @@ export class PersonalDictionaryStore {
   private index = new DictionaryIndex([]);
   private pending: Delta[] = [];
   private loading?: Promise<void>;
-  private writing: Promise<void> = Promise.resolve();
+  private writing: Promise<unknown> = Promise.resolve();
   private closing?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
   private closed = false;
@@ -207,7 +223,7 @@ export class PersonalDictionaryStore {
     }
   }
 
-  private async readState(): Promise<DictionaryState> {
+  private async readState(strict = false): Promise<DictionaryState> {
     let text: string;
     const handle =
       process.platform === "win32"
@@ -225,73 +241,160 @@ export class PersonalDictionaryStore {
     } finally {
       await handle?.close();
     }
-    let data: { version?: number; words?: unknown; pairs?: unknown };
-    try {
-      data = JSON.parse(text);
-    } catch {
-      this.warn(
-        "Dictionary state is malformed; using an empty personal dictionary",
-      );
-      return empty();
-    }
-    if (
-      !data ||
-      data.version !== 1 ||
-      !Array.isArray(data.words) ||
-      !Array.isArray(data.pairs)
-    ) {
-      this.warn(
-        "Dictionary state version/shape is unsupported; using an empty personal dictionary",
-      );
-      return empty();
-    }
     const time = this.now();
-    const validCount = (n: unknown) =>
-      typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1e9;
-    const validTime = (n: unknown) =>
-      typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= time;
-    const wordOK = (w: unknown): w is string =>
-      typeof w === "string" && validWord(w) && normalizeWord(w) === w;
-    const words = (data.words as WordStats[]).filter(
-      (w) =>
-        w &&
-        wordOK(w.word) &&
-        validCount(w.promptCount) &&
-        validTime(w.updatedAt),
+    const state = decodeDictionary(
+      text,
+      time,
+      strict
+        ? invalidDictionary
+        : (reason) =>
+            this.warn(reason + "; using an empty personal dictionary"),
+      strict,
     );
-    const pairs = (data.pairs as PrefixStats[]).filter(
-      (p) =>
-        p &&
-        wordOK(p.word) &&
-        typeof p.prefix === "string" &&
-        p.prefix.length >= 2 &&
-        normalizeWord(p.prefix) === p.prefix &&
-        p.word.startsWith(p.prefix) &&
-        p.word !== p.prefix &&
-        validCount(p.acceptCount) &&
-        validTime(p.updatedAt),
-    );
+    if (strict) return state;
     const bounded = new DictionaryIndex([]);
-    bounded.replace({ words, pairs });
+    bounded.replace(state);
     return bounded.snapshot(time);
+  }
+
+  private withPending(state: DictionaryState, count: number): DictionaryState {
+    const merged = new DictionaryIndex([]);
+    merged.replace(state);
+    for (const delta of this.pending.slice(0, count)) this.apply(merged, delta);
+    return merged.snapshot(this.now());
+  }
+
+  readPersonalDictionary(): Promise<DictionaryState> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      const state = (await this.prepareDirectory(false))
+        ? await this.readState(true)
+        : empty();
+      return this.withPending(state, this.pending.length);
+    });
+  }
+
+  forgetWord(rawWord: string): Promise<boolean> {
+    const word = normalizeWord(rawWord);
+    return this.editPersonalDictionary(false, (state) => {
+      const words = state.words.filter(
+        (entry) => normalizeWord(entry.word) !== word,
+      );
+      const pairs = state.pairs.filter(
+        (entry) => normalizeWord(entry.word) !== word,
+      );
+      const removed =
+        words.length !== state.words.length ||
+        pairs.length !== state.pairs.length;
+      if (!removed) return;
+      const archivedUsage = totalUsage(
+        state.words.filter((entry) => normalizeWord(entry.word) === word),
+        state.archivedUsage,
+      );
+      return { state: { words, pairs, archivedUsage }, result: true };
+    });
+  }
+
+  async importDictionary(
+    path: string,
+  ): Promise<{ words: number; pairs: number }> {
+    const imported = await readDictionaryBackup(path, this.now());
+    return this.editPersonalDictionary({ words: 0, pairs: 0 }, (state) => {
+      const words = new Set(state.words.map(({ word }) => word));
+      const pairs = new Set(
+        state.pairs.map(({ prefix, word }) => pairKey(prefix, word)),
+      );
+      const newWords = imported.words.filter(({ word }) => !words.has(word));
+      const newPairs = imported.pairs.filter(
+        ({ prefix, word }) => !pairs.has(pairKey(prefix, word)),
+      );
+      if (!newWords.length && !newPairs.length) return;
+      const merged = {
+        ...state,
+        words: [...state.words, ...newWords],
+        pairs: [...state.pairs, ...newPairs],
+      };
+      checkCapacity(merged);
+      return {
+        state: merged,
+        result: { words: newWords.length, pairs: newPairs.length },
+      };
+    });
+  }
+
+  async exportDictionary(path: string): Promise<number> {
+    const state = await this.readPersonalDictionary();
+    const samePath = (a: string, b: string) =>
+      a.toLowerCase() === b.toLowerCase();
+    const filename =
+      process.platform === "win32"
+        ? basename(path).replace(/[. ]+$/, "")
+        : basename(path);
+    if (
+      [
+        basename(this.path),
+        basename(this.learningMarker),
+        basename(this.path) + ".lock",
+        basename(this.path) + ".lock-v2",
+      ].some((name) => samePath(name, filename))
+    ) {
+      const directory = await realpath(dirname(path));
+      const storage = await realpath(dirname(this.path)).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        },
+      );
+      if (storage && samePath(directory, storage))
+        throw new Error(
+          "Choose a backup filename outside the live dictionary storage",
+        );
+    }
+    await writeDictionaryBackup(path, state);
+    return state.words.length;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error("Personal dictionary is closed");
+  }
+
+  private editPersonalDictionary<T>(
+    unchanged: T,
+    transform: (
+      state: DictionaryState,
+    ) => { state: DictionaryState; result: T } | undefined,
+  ): Promise<T> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      let result = unchanged;
+      await this.commit(false, (state) => {
+        const edit = transform(state);
+        if (!edit) return;
+        result = edit.result;
+        return edit.state;
+      });
+      return result;
+    });
   }
 
   persist(): Promise<void> {
     if (this.closed) return this.closing ?? Promise.resolve();
-    return this.enqueue(false);
+    return this.enqueue(() => this.commit(false));
   }
   clear(): Promise<void> {
     if (this.closed) return Promise.resolve();
-    return this.enqueue(true);
+    return this.enqueue(() => this.commit(true));
   }
-  private enqueue(clear: boolean): Promise<void> {
-    const next = this.writing.catch(() => {}).then(() => this.commit(clear));
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.writing.catch(() => {}).then(operation);
     this.writing = next;
     return next;
   }
-  private async commit(clear: boolean): Promise<void> {
+  private async commit(
+    clear: boolean,
+    edit?: (state: DictionaryState) => DictionaryState | undefined,
+  ): Promise<void> {
     await this.load();
-    if (!clear && !this.pending.length) return;
+    if (!clear && !edit && !this.pending.length) return;
     await this.prepareDirectory(true);
     const temp = `${this.path}.${randomUUID()}.tmp`;
     const release = await acquireDictionaryLock(
@@ -301,27 +404,30 @@ export class PersonalDictionaryStore {
     );
     let tempCreated = false;
     try {
-      const merged = new DictionaryIndex([]);
-      if (!clear) merged.replace(await this.readState());
+      let state = empty();
+      if (!clear) state = await this.readState(Boolean(edit));
       else if (process.platform !== "win32")
         await (await openPrivatePath(this.path))?.close();
       const count = this.pending.length;
-      if (!clear)
-        for (const delta of this.pending.slice(0, count))
-          this.apply(merged, delta);
+      if (!clear) state = this.withPending(state, count);
+      if (edit) {
+        const changed = edit(state);
+        if (!changed) {
+          this.index.replace(state);
+          return;
+        }
+        state = changed;
+      }
       const file = await open(temp, "wx", 0o600);
       tempCreated = true;
       try {
-        await file.writeFile(
-          JSON.stringify({ version: 1, ...merged.snapshot(this.now()) }) + "\n",
-          "utf8",
-        );
+        await file.writeFile(encodeDictionary(state), "utf8");
       } finally {
         await file.close();
       }
       await rename(temp, this.path);
       this.pending.splice(0, count);
-      this.index.replace(merged.snapshot(this.now()));
+      this.index.replace(state);
       for (const delta of this.pending) this.apply(this.index, delta);
     } finally {
       try {
@@ -345,7 +451,7 @@ export class PersonalDictionaryStore {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    this.closing = this.enqueue(false).catch((e) =>
+    this.closing = this.enqueue(() => this.commit(false)).catch((e) =>
       this.warn(`Dictionary close has unsaved changes: ${String(e)}`),
     );
     return this.closing;

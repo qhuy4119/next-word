@@ -82,7 +82,7 @@ jobs:
         run: |
           npm install --no-save --package-lock=false --ignore-scripts \
             "@earendil-works/pi-coding-agent@$PI_HOST_VERSION" "@earendil-works/pi-tui@$PI_HOST_VERSION"
-          node --experimental-strip-types --test test/host-wiring.test.ts test/dictionary-host.test.ts test/ghost-text-editor.test.ts test/render-ghost.test.ts
+          node --experimental-strip-types --test test/host-wiring.test.ts test/dictionary-host.test.ts test/dictionary-menu.test.ts test/ghost-text-editor.test.ts test/render-ghost.test.ts
           node scripts/install-smoke.mjs
   package-set:
     needs: native

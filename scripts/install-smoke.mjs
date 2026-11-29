@@ -161,7 +161,7 @@ try {
   await loader.reload();
   const loaded = loader.getExtensions();
   assert.deepEqual(loaded.errors, []);
-  assert.ok(loaded.extensions.some((e) => e.commands.has("ghost")));
+  assert.ok(loaded.extensions.some((e) => e.commands.has("autocomplete")));
   const nativePath = join(
     agentDir,
     `npm/node_modules/@sheethappiness/pi-ghost-autocomplete-${target}/ghost-native.node`,
@@ -231,7 +231,7 @@ try {
     assert.ok(
       gitExtensions.extensions.some(
         (extension) =>
-          extension.commands.has("ghost") &&
+          extension.commands.has("autocomplete") &&
           resolve(extension.path) ===
             resolve(gitRoot, gitManifest.pi.extensions[0]),
       ),

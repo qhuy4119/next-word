@@ -7,6 +7,7 @@ import { GhostTextEditor } from "./editor/ghost-text-editor.ts";
 import { GhostController } from "./completion/controller.ts";
 import { LazyPredictor } from "./runtime.ts";
 import { HybridPredictor } from "./completion/hybrid-predictor.ts";
+import { manageDictionary } from "./dictionary/menu.ts";
 import { PersonalDictionaryStore } from "./dictionary/store.ts";
 import { ensureWeights } from "./model/weights.ts";
 import { loadPredictor, assertNativeAvailable } from "./native/load.ts";
@@ -18,6 +19,25 @@ import type { WeightsOptions } from "./model/weights.ts";
 type EditorFactory = Parameters<
   ExtensionContext["ui"]["setEditorComponent"]
 >[0];
+const commandName = "autocomplete";
+const autocompleteActions = [
+  ["status", "Show completion and learning status"],
+  ["on", "Enable autocomplete"],
+  ["off", "Disable autocomplete"],
+  ["retry", "Retry predictor initialization"],
+  ["learning on", "Enable personal vocabulary learning"],
+  ["learning off", "Disable personal vocabulary learning"],
+  ["dictionary", "Open the personal dictionary"],
+  ["dictionary clear", "Clear the personal dictionary and its usage history"],
+] as const;
+
+const normalizeAction = (args: string) =>
+  args.trimStart().replace(/\s+/g, " ").toLowerCase();
+
+const isAutocompleteArgument = (lines: string[], line: number, column: number) =>
+  line === 0 &&
+  lines[0]?.slice(0, column).trimStart().startsWith(`/${commandName} `);
+
 export interface GhostServices {
   prepare(options: WeightsOptions): Promise<string>;
   load(options: PredictorOptions): Predictor;
@@ -151,7 +171,7 @@ export default function ghostAutocomplete(
       status = `unavailable: ${error instanceof Error ? error.message : String(error)}`;
       if (!reported) {
         reported = true;
-        ctx.ui.notify(`${status}. Use /ghost retry.`, "warning");
+        ctx.ui.notify(`${status}. Use /${commandName} retry.`, "warning");
       }
     };
     const model = new LazyPredictor(
@@ -183,9 +203,9 @@ export default function ghostAutocomplete(
       // Persistence can finish after the model's UI timeout or after a new lease.
       // Deliver data-loss warnings to the current UI; gate stale startup messages.
       if (message.includes("unsaved"))
-        (context ?? ctx).ui.notify(`${message}. Use /ghost retry.`, "warning");
+        (context ?? ctx).ui.notify(`${message}. Use /${commandName} retry.`, "warning");
       else if (owns())
-        ctx.ui.notify(`${message}. Use /ghost retry.`, "warning");
+        ctx.ui.notify(`${message}. Use /${commandName} retry.`, "warning");
     };
     dictionary = openDictionary(diagnostic);
     runtime = new HybridPredictor(
@@ -234,6 +254,22 @@ export default function ghostAutocomplete(
     await loadLearningPreference(ctx);
   }
   pi.on("session_start", async (_event, ctx) => {
+    ctx.ui.addAutocompleteProvider?.((provider) => ({
+      triggerCharacters: provider.triggerCharacters,
+      shouldTriggerFileCompletion: (lines, line, column) =>
+        isAutocompleteArgument(lines, line, column) ||
+        (provider.shouldTriggerFileCompletion?.(lines, line, column) ?? true),
+      getSuggestions: (lines, line, column, options) =>
+        provider.getSuggestions(
+          lines,
+          line,
+          column,
+          options.force && isAutocompleteArgument(lines, line, column)
+            ? { ...options, force: false }
+            : options,
+        ),
+      applyCompletion: provider.applyCompletion.bind(provider),
+    }));
     if (context) await stop(context);
     context = ctx;
     await start(ctx);
@@ -261,11 +297,17 @@ export default function ghostAutocomplete(
     }
     return { action: "continue" };
   });
-  pi.registerCommand("ghost", {
-    description:
-      "Ghost word completion: on | off | status | retry | learning on | learning off | dictionary clear",
+  const autocompleteCommand: Parameters<ExtensionAPI["registerCommand"]>[1] = {
+    description: "Manage autocomplete and the personal dictionary",
+    getArgumentCompletions(prefix) {
+      const query = normalizeAction(prefix);
+      const matches = autocompleteActions
+        .filter(([action]) => action.startsWith(query))
+        .map(([value, description]) => ({ value, label: value, description }));
+      return matches.length ? matches : null;
+    },
     handler: async (args, ctx) => {
-      const action = args.trim() || "status";
+      const action = normalizeAction(args).trimEnd() || "status";
       if (action === "status") {
         await loadLearningPreference(ctx);
         const model =
@@ -294,6 +336,26 @@ export default function ghostAutocomplete(
         await learningPreference;
         return;
       }
+      if (action === "dictionary") {
+        if (ctx.mode !== "tui") {
+          ctx.ui.notify("The personal dictionary menu requires interactive Pi", "warning");
+          return;
+        }
+        await loadLearningPreference(ctx);
+        const active = dictionary;
+        const store = active ?? dictionaryFor(ctx);
+        try {
+          await manageDictionary(ctx, store, learningEnabled, () => controller?.reset());
+        } catch (error) {
+          ctx.ui.notify(
+            `Ghost dictionary menu failed: ${String(error)}`,
+            "warning",
+          );
+        } finally {
+          if (!active) await store.close();
+        }
+        return;
+      }
       if (action === "dictionary clear") {
         try {
           if (runtime) await runtime.clearDictionary();
@@ -317,7 +379,7 @@ export default function ghostAutocomplete(
       }
       if (!["on", "off", "retry"].includes(action)) {
         ctx.ui.notify(
-          "Usage: /ghost on | off | status | retry | learning on | learning off | dictionary clear",
+          `Usage: /${commandName} ${autocompleteActions.map(([name]) => name).join(" | ")}`,
           "warning",
         );
         return;
@@ -327,5 +389,19 @@ export default function ghostAutocomplete(
       context = ctx;
       if (enabled) await start(ctx);
     },
-  });
+  };
+  pi.registerCommand(commandName, autocompleteCommand);
+  for (const [action, description] of autocompleteActions) {
+    const name = `${commandName}-${action.replaceAll(" ", "-")}`;
+    pi.registerCommand(name, {
+      description,
+      async handler(args, ctx) {
+        if (args.trim()) {
+          ctx.ui.notify(`Usage: /${name}`, "warning");
+          return;
+        }
+        await autocompleteCommand.handler(action, ctx);
+      },
+    });
+  }
 }
