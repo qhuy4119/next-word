@@ -604,6 +604,24 @@ mod tests {
         );
     }
 
+    /// The same suggestion, allowing for float rounding: rows scored in
+    /// different pieces sum in a different order.
+    fn assert_same(got: Option<Suggestion>, expected: &Option<Suggestion>) {
+        match (got, expected) {
+            (Some(got), Some(expected)) => {
+                assert_eq!(got.suffix, expected.suffix);
+                assert!(
+                    (got.confidence - expected.confidence).abs()
+                        <= 1e-5 * expected.confidence.max(1e-3),
+                    "{} vs {}",
+                    got.confidence,
+                    expected.confidence
+                );
+            }
+            (got, expected) => assert_eq!(&got, expected),
+        }
+    }
+
     fn tiny_tokenizer() -> Tokenizer {
         tokenizer::tests::tiny()
     }
@@ -654,7 +672,7 @@ mod tests {
         let scored = engine.session.stats.tokens;
         assert!(scored > 0, "some prefill happened before the cancel");
         assert!(!engine.memory.dirty, "the head was not dropped");
-        assert_eq!(engine.complete(&query), expected);
+        assert_same(engine.complete(&query), &expected);
         assert!(
             engine.session.stats.tokens < tiny_engine_tokens(&query) + scored,
             "the pieces scored before the cancel are reused"
@@ -675,7 +693,7 @@ mod tests {
         assert!(warm.session.stats.head_tokens > 0, "head scored by warm");
         warm.warm(query.before, &never);
         let before = warm.session.stats;
-        assert_eq!(warm.complete(&query), expected);
+        assert_same(warm.complete(&query), &expected);
         let after = warm.session.stats;
         assert_eq!(after.head_tokens, before.head_tokens, "no head work left");
         assert!(
@@ -687,7 +705,7 @@ mod tests {
         let mut stopped = tiny_engine();
         stopped.warm("", &|| true);
         assert_eq!(stopped.session.stats.tokens, 0);
-        assert_eq!(stopped.complete(&query), expected);
+        assert_same(stopped.complete(&query), &expected);
     }
 
     #[test]

@@ -138,7 +138,11 @@ fn health_answers_without_a_session() {
     assert_eq!(health["id"], 7);
     assert_eq!(health["ok"], true);
     assert_eq!(health["model"], "idle");
-    assert!(health["rssMb"].as_f64().unwrap() > 0.0);
+    if cfg!(any(windows, target_os = "linux")) {
+        assert!(health["rssMb"].as_f64().unwrap() > 0.0);
+    } else {
+        assert!(health["rssMb"].is_null() || health["rssMb"].as_f64().unwrap() > 0.0);
+    }
     assert!(health["ms"].as_f64().is_some());
     harness.finish();
 }
