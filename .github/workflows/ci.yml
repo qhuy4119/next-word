@@ -99,7 +99,7 @@ jobs:
       - name: Validate complete release set without publishing
         run: |
           mkdir release
-          cp downloads/pi-ghost-linux-x64-gnu/pi-autocomplete-*.tgz release/
+          cp downloads/pi-ghost-linux-x64-gnu/next-word-*.tgz release/
           find downloads -name 'sheethappiness-*.tgz' -exec cp {} release/ \;
           node scripts/release.mjs release
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
