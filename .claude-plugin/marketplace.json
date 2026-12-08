@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "next-word",
+  "description": "Local, private ghost-text word completion",
+  "owner": {
+    "name": "Huy Nguyen"
+  },
+  "plugins": [
+    {
+      "name": "next-word",
+      "description": "Local ghost-text word completion in the prompt box, from a private on-device model",
+      "author": {
+        "name": "Huy Nguyen"
+      },
+      "source": "./claude-code-mod"
+    }
+  ]
+}

@@ -98,6 +98,32 @@ Tier 1 works without the sidecar or the model. `/next-word status` shows what is
 built. `node scripts/install-local.mjs` installs packed release tarballs into Pi instead; packing
 is described in [`docs/releasing.md`](docs/releasing.md).
 
+## Install
+
+Build the sidecar and the Pi addon (see Build), then copy them somewhere stable, for example
+`~/.next-word/bin/next-word-sidecar(.exe)` and `~/.next-word/bin/ghost-native.node`.
+
+**Claude Code**:
+
+```sh
+claude plugin marketplace add qhuy4119/next-word
+claude plugin install next-word@next-word
+```
+
+Then set the plugin's options (`claude plugin configure next-word`): `sidecarPath` to the copied
+sidecar and `modelDir` to the folder holding the model files (the Pi extension's download,
+`~/.pi/agent/ghost-autocomplete/models/<model id>/`, works).
+
+**Pi**:
+
+```sh
+pi install git:github.com/qhuy4119/next-word
+```
+
+and set `PI_GHOST_NATIVE_PATH` to the absolute path of the copied `ghost-native.node` in the
+environment Pi starts from. Remove `pi-autocomplete` first if it is installed: both replace the
+editor's ghost text. next-word imports its personal dictionary on first start.
+
 ## Privacy
 
 - Everything runs locally. Prompt text is never sent anywhere; the only network access is the Pi
