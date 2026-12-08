@@ -138,11 +138,8 @@ try {
           }
           assert.equal(editor.getText(), prompt + typed);
           assert.equal(
-            controller.visible({
-              text: editor.getText(),
-              ...editor.getCursor(),
-              session: "benchmark",
-            }),
+            /\x1b\[2m(.*?)\x1b\[22m/.exec(editor.render(100).join(""))?.[1] ??
+              null,
             kind === "hit" ? "se" : null,
           );
           if (count) {

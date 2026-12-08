@@ -17,6 +17,7 @@ export class LazyPredictor implements Predictor {
   private observations: string[] = [];
   private engineReady = false;
   private flushing: Promise<void> | undefined;
+  private cancelledThrough = 0;
   constructor(stateDir: string, dependencies: RuntimeDependencies) {
     this.stateDir = stateDir;
     this.dependencies = dependencies;
@@ -43,10 +44,34 @@ export class LazyPredictor implements Predictor {
   async ready(): Promise<void> {
     await this.get();
   }
-  async complete(before: string, prefix: string): Promise<Suggestion | null> {
+  async complete(
+    before: string,
+    prefix: string,
+    generation?: number,
+  ): Promise<Suggestion | null> {
     const engine = await this.get();
-    if (this.closed || this.dependencies.canComplete?.() === false) return null;
-    return engine.complete(before, prefix);
+    if (
+      this.closed ||
+      this.dependencies.canComplete?.() === false ||
+      this.isCancelled(generation)
+    )
+      return null;
+    // Engines without cancellation take only the query.
+    return engine.cancel && generation !== undefined
+      ? engine.complete(before, prefix, generation)
+      : engine.complete(before, prefix);
+  }
+  private isCancelled(generation: number | undefined): boolean {
+    return generation !== undefined && generation <= this.cancelledThrough;
+  }
+  /** Also covers requests still waiting for the engine to load. */
+  cancel(generation: number): void {
+    this.cancelledThrough = Math.max(this.cancelledThrough, generation);
+    if (this.engine && !this.closed) this.engine.cancel?.(generation);
+  }
+  async painted(before: string, prefix: string, suffix: string) {
+    if (this.engine && !this.closed)
+      await this.engine.painted?.(before, prefix, suffix);
   }
   async observe(prompts: string[]) {
     if (this.closed) return;

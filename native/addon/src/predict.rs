@@ -1,8 +1,9 @@
 // Dedicated engine thread adapted from OMP crates/pi-natives/src/predict.rs.
-use ghost_predictor::{Config, Predictor, Query};
+use ghost_predictor::{Config, Generations, Predictor, Query};
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 #[napi(object)]
@@ -80,6 +81,19 @@ impl Worker {
             .map_err(|_| Error::from_reason("prediction engine stopped"))?
             .map_err(Error::from_reason)
     }
+    /// Queue `work` without waiting for it; dropped when the queue is full
+    /// or closed, which only background work may tolerate.
+    fn submit(&self, work: impl FnOnce(&mut Box<dyn Predictor>) + Send + 'static) {
+        if let Ok(guard) = self.jobs.lock()
+            && let Some(sender) = guard.as_ref()
+        {
+            let _ = sender.try_send(Box::new(move |engine| {
+                if let Ok(engine) = engine {
+                    work(engine);
+                }
+            }));
+        }
+    }
     async fn close(&self) -> Result<()> {
         self.closed
             .get_or_init(|| async {
@@ -103,9 +117,28 @@ impl Worker {
     }
 }
 
+/// One queued `complete` request, counted until its job starts or is
+/// dropped unrun.
+struct Pending(Arc<AtomicUsize>);
+impl Pending {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[napi]
 pub struct TextPredictor {
     worker: Worker,
+    generations: Generations,
+    /// `complete` requests queued but not started: background warming yields
+    /// to them.
+    pending: Arc<AtomicUsize>,
 }
 #[napi]
 impl TextPredictor {
@@ -119,27 +152,65 @@ impl TextPredictor {
             })
             .map_err(|e| format!("{e:#}"))
         })?;
-        Ok(Self { worker })
+        Ok(Self {
+            worker,
+            generations: Generations::default(),
+            pending: Arc::new(AtomicUsize::new(0)),
+        })
     }
     #[napi]
     pub async fn ready(&self) -> Result<()> {
-        self.worker.run(|_| Ok(())).await
+        self.worker.run(|_| Ok(())).await?;
+        self.warm_head();
+        Ok(())
     }
+    /// Score the engine's head in the background so the first completion
+    /// after load or a memory change does not pay for it.
+    fn warm_head(&self) {
+        let pending = self.pending.clone();
+        self.worker.submit(move |engine| {
+            engine.warm("", &|| pending.load(Ordering::Acquire) > 0);
+        });
+    }
+    /// Best completion, or `null`. With a `generation` (a non-negative
+    /// integer), the request resolves to `null` early once that generation is
+    /// cancelled, whether it is still queued or already running.
     #[napi]
-    pub async fn complete(&self, before: String, prefix: String) -> Result<Option<PredictedWord>> {
+    pub async fn complete(
+        &self,
+        before: String,
+        prefix: String,
+        generation: Option<i64>,
+    ) -> Result<Option<PredictedWord>> {
+        let generations = self.generations.clone();
+        let generation = generation.and_then(|g| u64::try_from(g).ok());
+        let pending = Pending::new(&self.pending);
         self.worker
             .run(move |engine| {
-                Ok(engine
-                    .complete(&Query {
-                        before: &before,
-                        prefix: &prefix,
-                    })
-                    .map(|s| PredictedWord {
-                        suffix: s.suffix,
-                        confidence: f64::from(s.confidence),
-                    }))
+                drop(pending);
+                let query = Query {
+                    before: &before,
+                    prefix: &prefix,
+                };
+                let suggestion = match generation {
+                    Some(g) => engine.complete_until(&query, &|| generations.is_cancelled(g)),
+                    None => engine.complete(&query),
+                };
+                Ok(suggestion.map(|s| PredictedWord {
+                    suffix: s.suffix,
+                    confidence: f64::from(s.confidence),
+                }))
             })
             .await
+    }
+    /// Cancel `complete` requests of `generation` and every older one. Takes
+    /// effect immediately, outside the request queue; negative values cancel
+    /// nothing.
+    #[napi]
+    pub fn cancel(&self, generation: i64) {
+        if let Ok(generation) = u64::try_from(generation) {
+            self.generations.cancel_through(generation);
+        }
     }
     #[napi]
     pub async fn observe(&self, prompts: Vec<String>) -> Result<()> {
@@ -148,6 +219,25 @@ impl TextPredictor {
                 for prompt in prompts {
                     engine.observe(&prompt);
                 }
+                Ok(())
+            })
+            .await?;
+        self.warm_head();
+        Ok(())
+    }
+    /// Record that `suffix` was painted after `prefix`; only painted words
+    /// count as typed past when the user keeps typing.
+    #[napi]
+    pub async fn painted(&self, before: String, prefix: String, suffix: String) -> Result<()> {
+        self.worker
+            .run(move |engine| {
+                engine.painted(
+                    &Query {
+                        before: &before,
+                        prefix: &prefix,
+                    },
+                    &suffix,
+                );
                 Ok(())
             })
             .await

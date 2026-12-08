@@ -5,6 +5,8 @@ artifacts/
 *.log
 *.node
 *.gguf
+# Prompt history extracted for evaluation is private text.
+*.jsonl
 *.part
 .env
 .env.*

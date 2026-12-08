@@ -1,6 +1,6 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 export function cacheRoot(): string {
   return (
     process.env.PI_GHOST_CACHE_DIR ||
@@ -21,4 +21,8 @@ export function personalDictionaryPath(): string {
     "dictionary",
     "personal-v1.json",
   );
+}
+/** Tier 1's learned state, beside the personal dictionary it was first imported from. */
+export function lexiconStatePath(dictionaryPath: string): string {
+  return join(dirname(dictionaryPath), "lexicon-v1.glxs");
 }

@@ -73,6 +73,8 @@ test("Pi dictionary learns before model ready and honors learning off across res
             });
             return dictionary;
           },
+          // Pins suggestions to the JS dictionary, whose learning rules this test covers.
+          createLexicon: () => undefined,
         }),
       process.cwd(),
       createEventBus(),
@@ -191,7 +193,7 @@ test("Pi dictionary learns before model ready and honors learning off across res
   await command("status");
   assert.match(
     messages.pop()!,
-    /dictionary on \(ready\).*model on \(preparing model\).*learning on/,
+    /dictionary on \(ready[^)]*\).*model on \(preparing model\).*learning on/,
   );
   const originalFactory = factory;
   await alias("learning-off");

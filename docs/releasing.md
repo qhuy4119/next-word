@@ -1,5 +1,8 @@
 # Preparing v0.1.2 for publication
 
+> This is upstream pi-autocomplete's npm release checklist, kept for reference. next-word is not
+> published to npm; build it from source as the README describes.
+
 The canonical repository is [`softsock/pi-autocomplete`](https://github.com/softsock/pi-autocomplete).
 The npm parent is `pi-autocomplete`; the unscoped `pi-ghost-autocomplete` name
 belongs to a different author and must not be used for this release.

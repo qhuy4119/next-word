@@ -97,6 +97,10 @@ export class PersonalDictionaryStore {
   get status(): string {
     return this.closed ? "closed" : this.loaded ? "ready" : "loading";
   }
+  /** The personal dictionary file (`personal-v1.json`). */
+  get filePath(): string {
+    return this.path;
+  }
   private warn(message: string): void {
     if (this.warnings.has(message)) return;
     this.warnings.add(message);

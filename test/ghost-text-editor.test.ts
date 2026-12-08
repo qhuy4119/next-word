@@ -44,9 +44,10 @@ class FakeController implements CompletionController {
   update(_snapshot: Snapshot, query: Query | undefined) {
     this.query = query;
   }
-  visible(s: Snapshot) {
-    return !this.dismissed && s.text.endsWith("hel") ? "lo" : null;
+  visible(_snapshot: Snapshot) {
+    return !this.dismissed && this.query?.prefix === "hel" ? "lo" : null;
   }
+  painted() {}
   dismiss() {
     this.dismissed = true;
   }
@@ -91,7 +92,11 @@ test("editor reuses the query across input and paint, and respects changing host
   editor.handleInput("\x1b[D");
   editor.render(80);
   assert.equal(controller.query, undefined);
+  // Moving back to the end of the word is not typing it: no query until a key inserts again.
   editor.handleInput("\x1b[C");
+  assert.equal(controller.query, undefined);
+  editor.handleInput("p");
+  editor.handleInput("\x7f");
   assert.deepEqual(controller.query, query);
   editor.handleInput("\x1b[200~");
   editor.render(80);
@@ -125,7 +130,7 @@ test("editor reuses the query across input and paint, and respects changing host
   assert.deepEqual(controller.query, query);
 });
 
-test("stationary editor reflects dictionary load, learning, decay, merge, and clear", async (t) => {
+test("dictionary load, learning, decay, merge and clear reach a stationary editor on refresh", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ghost-editor-dictionary-"));
   const path = join(dir, "dictionary.json");
   const common = [["because", 0.001]] as const;
@@ -164,44 +169,80 @@ test("stationary editor reflects dictionary load, learning, decay, merge, and cl
     await rm(dir, { recursive: true, force: true });
   });
   const { editor } = setup(controller);
-  const suffix = () => {
-    editor.render(80);
-    return controller.visible({
-      text: editor.getText(),
-      ...editor.getCursor(),
-      session: "test",
-    });
+  const suffix = () =>
+    /\x1b\[2m(.*?)\x1b\[22m/.exec(editor.render(80).join(""))?.[1] ?? null;
+  const refreshed = () => {
+    controller.refresh();
+    return suffix();
   };
 
   editor.setText("becau");
   assert.equal(suffix(), null);
   await dictionary.load();
-  assert.equal(suffix(), "se");
+  assert.equal(refreshed(), "se");
+  const repaints = updates;
   reply({ suffix: "wrong", confidence: 1 });
   await tick();
-  assert.equal(updates, 0);
+  assert.equal(updates, repaints);
   assert.equal(suffix(), "se");
 
   editor.setText("capric");
   assert.equal(suffix(), null);
   dictionary.recordPrompt("capricorn");
   dictionary.recordPrompt("capricorn");
-  assert.equal(suffix(), "orn");
+  assert.equal(refreshed(), "orn");
   now += 30 * 86_400_000;
-  assert.equal(suffix(), null);
+  assert.equal(refreshed(), null);
 
   editor.setText("novel");
   assert.equal(suffix(), null);
   await writer.load();
   writer.recordAcceptance("novel", "ist");
   await writer.persist();
-  assert.equal(suffix(), null);
+  assert.equal(refreshed(), null);
   await dictionary.persist();
-  assert.equal(suffix(), "ist");
+  assert.equal(refreshed(), "ist");
   await dictionary.clear();
+  controller.refresh();
   editor.handleInput("\t");
   assert.equal(editor.getText(), "novel");
   assert.equal(suffix(), null);
+});
+test("repaints read suggestion state without recomputing it", () => {
+  const updates: (Query | undefined)[] = [];
+  let lookups = 0;
+  const controller = new GhostController(
+    {
+      fastComplete(_before, prefix) {
+        lookups++;
+        return prefix === "hel" ? { suffix: "lo", confidence: 1 } : undefined;
+      },
+      async ready() {},
+      async complete() {
+        return null;
+      },
+      async observe() {},
+      async feedback() {},
+      async persist() {},
+      async close() {},
+    },
+    () => {},
+  );
+  const update = controller.update.bind(controller);
+  controller.update = (snapshot, query) => {
+    updates.push(query);
+    update(snapshot, query);
+  };
+  const { editor } = setup(controller);
+  editor.setText("hel");
+  const before = { updates: updates.length, lookups };
+  for (let i = 0; i < 5; i++)
+    assert.ok(editor.render(80).some((row) => row.includes("\x1b[2mlo")));
+  assert.deepEqual({ updates: updates.length, lookups }, before);
+  editor.focused = false;
+  editor.render(80);
+  assert.equal(updates.length, before.updates + 1);
+  assert.equal(updates.at(-1), undefined);
 });
 test("real CustomEditor render is pure and Enter excludes ghost", () => {
   const { editor } = setup();
@@ -457,4 +498,38 @@ test("split bracketed paste buffers control keys without accepting ghost", () =>
   }
   assert.equal(editor.getText(), plain.getText());
   assert.ok(!editor.getText().includes("hello"));
+});
+test("a suggestion that does not fit is never an exposure", async () => {
+  const feedback: boolean[] = [];
+  const painted: string[] = [];
+  const controller = new GhostController(
+    {
+      async ready() {},
+      async complete(_before, prefix) {
+        return prefix === "hel" ? { suffix: "lo", confidence: 1 } : null;
+      },
+      painted(_before, prefix, suffix) {
+        painted.push(prefix + suffix);
+      },
+      async observe() {},
+      async feedback(_before, _prefix, _suffix, accepted) {
+        feedback.push(accepted);
+      },
+      async persist() {},
+      async close() {},
+    },
+    () => {},
+  );
+  const { editor } = setup(controller);
+  editor.setText("hel");
+  await tick();
+  assert.ok(!editor.render(4).join("").includes("\x1b[2m"));
+  editor.handleInput("x");
+  assert.deepEqual({ feedback, painted }, { feedback: [], painted: [] });
+  editor.handleInput("\x7f");
+  await tick();
+  assert.ok(editor.render(40).join("").includes("\x1b[2mlo"));
+  editor.render(40);
+  editor.handleInput("x");
+  assert.deepEqual({ feedback, painted }, { feedback: [false], painted: ["hello"] });
 });

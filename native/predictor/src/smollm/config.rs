@@ -44,6 +44,15 @@ pub trait Decoder: Send {
     /// Fails when the sequence exceeds the model's position limit or the
     /// device fails; the cache is then empty.
     fn forward(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>>;
+    /// Score `tokens` as alternative next tokens after the cached sequence:
+    /// each sits at the same position and attends to the cache and itself
+    /// only. Returns their log-probability rows (row-major
+    /// `[tokens.len(), vocab]`) and their KV rows for [`Decoder::restore`];
+    /// the cached sequence is unchanged.
+    ///
+    /// # Errors
+    /// As [`Decoder::forward`].
+    fn forward_siblings(&mut self, tokens: &[u32]) -> anyhow::Result<(Vec<f32>, Vec<KvRow>)>;
 }
 
 /// Hyper-parameters read from `config.json`.

@@ -1,5 +1,5 @@
 [workspace]
-members = ["predictor", "addon"]
+members = ["predictor", "addon", "bench", "lexicon", "sidecar"]
 resolver = "2"
 
 [workspace.package]

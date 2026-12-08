@@ -149,6 +149,9 @@ pub struct SearchParams {
     pub top_free: usize,
     /// Longest completion in characters beyond the prefix.
     pub max_chars: usize,
+    /// Score a node's expandable children together in one decoder call as
+    /// soon as the node is expanded.
+    pub sibling_batch: bool,
 }
 
 impl Default for SearchParams {
@@ -158,6 +161,7 @@ impl Default for SearchParams {
             top_prefix: 6,
             top_free: 3,
             max_chars: 24,
+            sibling_batch: false,
         }
     }
 }
@@ -169,6 +173,15 @@ pub trait Rows {
     /// # Errors
     /// Propagates model failures.
     fn row(&mut self, path: &[u32]) -> anyhow::Result<Arc<[f32]>>;
+
+    /// Hint that the rows after `parent` + each of `children` will likely be
+    /// asked for; `parent`'s row was the last one returned.
+    ///
+    /// # Errors
+    /// Propagates model failures.
+    fn prefetch(&mut self, _parent: &[u32], _children: &[u32]) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 struct Node {
@@ -212,6 +225,7 @@ impl Ord for Node {
 ///
 /// # Errors
 /// Propagates model failures from `rows`.
+#[cfg(test)]
 pub fn complete_nbest(
     index: &TokenIndex,
     params: SearchParams,
@@ -219,51 +233,124 @@ pub fn complete_nbest(
     n: usize,
     rows: &mut impl Rows,
 ) -> anyhow::Result<Vec<(String, f32)>> {
-    let mut heap = BinaryHeap::new();
-    let mut seq = 0u64;
-    let mut push = |heap: &mut BinaryHeap<Node>, cost, path, remaining, out, terminal| {
-        seq += 1;
-        heap.push(Node {
+    let mut search = Search::new(params, target, n);
+    search.run(index, n, rows)?;
+    Ok(search.finish(n))
+}
+
+/// A best-first search that can stop after the first completion and resume
+/// later for alternatives. Resuming performs exactly the expansions a search
+/// for all alternatives up front would have, so the results are the same.
+pub struct Search {
+    params: SearchParams,
+    heap: BinaryHeap<Node>,
+    seq: u64,
+    /// Prefix-consistent probability mass (upper bound), refined as partial
+    /// tokens are expanded.
+    mass: f64,
+    expanded: usize,
+    budget: usize,
+    found: Vec<(String, f64)>,
+    /// The expansion budget is spent or the frontier is empty.
+    done: bool,
+}
+
+impl Search {
+    /// A search for up to `alternatives` completions of `target`; the
+    /// expansion budget grows with `alternatives`.
+    pub fn new(params: SearchParams, target: &str, alternatives: usize) -> Self {
+        let mut search = Self {
+            params,
+            heap: BinaryHeap::new(),
+            seq: 0,
+            mass: 1.0,
+            expanded: 0,
+            budget: params.max_expand + 4 * alternatives.saturating_sub(1),
+            found: Vec::new(),
+            done: false,
+        };
+        search.push(0.0, Vec::new(), target.to_owned(), String::new(), false);
+        search
+    }
+
+    fn push(&mut self, cost: f64, path: Vec<u32>, remaining: String, out: String, terminal: bool) {
+        self.seq += 1;
+        self.heap.push(Node {
             cost,
-            seq,
+            seq: self.seq,
             path,
             remaining,
             out,
             terminal,
         });
-    };
-    push(
-        &mut heap,
-        0.0,
-        Vec::new(),
-        target.to_owned(),
-        String::new(),
-        false,
-    );
-    // Prefix-consistent probability mass (upper bound), refined as partial
-    // tokens are expanded.
-    let mut mass = 1.0f64;
-    let mut expanded = 0;
-    let budget = params.max_expand + 4 * n.saturating_sub(1);
-    let mut found: Vec<(String, f64)> = Vec::new();
-    let add = |found: &mut Vec<(String, f64)>, out: String, logp: f64| {
-        if !found.iter().any(|(word, _)| *word == out) {
-            found.push((out, logp));
-        }
-    };
+    }
 
-    while found.len() < n {
-        let Some(node) = heap.pop() else { break };
+    fn add(&mut self, out: String, logp: f64) {
+        if !self.found.iter().any(|(word, _)| *word == out) {
+            self.found.push((out, logp));
+        }
+    }
+
+    /// Whether no further expansion can happen.
+    pub const fn done(&self) -> bool {
+        self.done
+    }
+
+    /// The most probable completion found so far, with its confidence
+    /// against the mass refined so far. The mass only shrinks as the search
+    /// goes on, so this confidence never exceeds the final one.
+    pub fn first(&self) -> Option<(&str, f32)> {
+        if self.mass <= 0.0 {
+            return None;
+        }
+        self.found
+            .first()
+            .map(|(word, logp)| (word.as_str(), self.confidence(*logp)))
+    }
+
+    fn confidence(&self, logp: f64) -> f32 {
+        (logp.exp() / self.mass).min(1.0) as f32
+    }
+
+    /// Expand until `n` distinct completions are found or the search ends.
+    ///
+    /// # Errors
+    /// Propagates model failures from `rows`.
+    pub fn run(
+        &mut self,
+        index: &TokenIndex,
+        n: usize,
+        rows: &mut impl Rows,
+    ) -> anyhow::Result<()> {
+        while !self.done && self.found.len() < n {
+            let Some(node) = self.heap.pop() else {
+                self.done = true;
+                break;
+            };
+            let logp = -node.cost;
+            if node.terminal {
+                self.add(node.out, logp);
+                continue;
+            }
+            if self.expanded >= self.budget {
+                self.done = true;
+                break;
+            }
+            self.expanded += 1;
+            let row = rows.row(&node.path)?;
+            let open = self.expand(index, &node, &row);
+            if self.params.sibling_batch && open.len() > 1 {
+                rows.prefetch(&node.path, &open)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Push `node`'s children; returns the tokens of the ones that may be
+    /// expanded later.
+    fn expand(&mut self, index: &TokenIndex, node: &Node, row: &[f32]) -> Vec<u32> {
+        let mut open = Vec::new();
         let logp = -node.cost;
-        if node.terminal {
-            add(&mut found, node.out, logp);
-            continue;
-        }
-        if expanded >= budget {
-            break;
-        }
-        expanded += 1;
-        let row = rows.row(&node.path)?;
         let node_mass = logp.exp();
         if !node.remaining.is_empty() {
             let r = node.remaining.as_str();
@@ -272,40 +359,36 @@ pub fn complete_nbest(
             // a boundary): the editor also asks on finished words.
             let kept: Vec<u32> = cand.iter().chain(&ends).copied().collect();
             if kept.is_empty() {
-                mass -= node_mass;
-                continue;
+                self.mass -= node_mass;
+                return open;
             }
-            mass = node_mass.mul_add(logsumexp(&row, &kept).exp_m1(), mass);
+            self.mass = node_mass.mul_add(logsumexp(row, &kept).exp_m1(), self.mass);
             let mut ranked: Vec<(u32, f32)> =
                 cand.iter().map(|&id| (id, row[id as usize])).collect();
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for &(id, lp) in ranked.iter().take(params.top_prefix) {
+            for &(id, lp) in ranked.iter().take(self.params.top_prefix) {
                 let text = index.text(id);
                 let mut path = node.path.clone();
                 path.push(id);
                 let cost = node.cost - f64::from(lp);
                 if text.len() <= r.len() {
-                    push(
-                        &mut heap,
-                        cost,
-                        path,
-                        r[text.len()..].to_owned(),
-                        String::new(),
-                        false,
-                    );
+                    open.push(id);
+                    self.push(cost, path, r[text.len()..].to_owned(), String::new(), false);
                 } else {
                     // A boundary inside the covering token closes the word there.
                     let (run, closed) = word_run(&text[r.len()..]);
-                    push(&mut heap, cost, path, String::new(), run.to_owned(), closed);
+                    if !closed {
+                        open.push(id);
+                    }
+                    self.push(cost, path, String::new(), run.to_owned(), closed);
                 }
             }
-            continue;
+            return open;
         }
         if !node.out.is_empty() {
             // "Stop here": the word ends before the next token.
-            let boundary = logsumexp(&row, &index.boundary_ids);
-            push(
-                &mut heap,
+            let boundary = logsumexp(row, &index.boundary_ids);
+            self.push(
                 node.cost - boundary,
                 node.path.clone(),
                 String::new(),
@@ -313,15 +396,17 @@ pub fn complete_nbest(
                 true,
             );
         }
-        if node.out.chars().count() >= params.max_chars {
-            continue;
+        if node.out.chars().count() >= self.params.max_chars {
+            return open;
         }
-        for (id, lp) in top_k(&row, &index.cont_ids, params.top_free) {
+        for (id, lp) in top_k(row, &index.cont_ids, self.params.top_free) {
             let (run, closed) = word_run(index.text(id));
             let mut path = node.path.clone();
             path.push(id);
-            push(
-                &mut heap,
+            if !closed {
+                open.push(id);
+            }
+            self.push(
                 node.cost - f64::from(lp),
                 path,
                 String::new(),
@@ -329,24 +414,33 @@ pub fn complete_nbest(
                 closed,
             );
         }
+        open
     }
-    // Budget spent: top up with the best finished words already queued.
-    let mut finished: Vec<Node> = heap.into_iter().filter(|node| node.terminal).collect();
-    finished.sort_by(|a, b| b.cmp(a));
-    for node in finished {
-        if found.len() >= n {
-            break;
+
+    /// Up to `n` completions, most probable first: the ones found, topped up
+    /// with the best finished words still queued when the budget ran out.
+    pub fn finish(mut self, n: usize) -> Vec<(String, f32)> {
+        let mut finished: Vec<Node> = std::mem::take(&mut self.heap)
+            .into_iter()
+            .filter(|node| node.terminal)
+            .collect();
+        finished.sort_by(|a, b| b.cmp(a));
+        for node in finished {
+            if self.found.len() >= n {
+                break;
+            }
+            self.add(node.out, -node.cost);
         }
-        add(&mut found, node.out, -node.cost);
+        if self.mass <= 0.0 {
+            return Vec::new();
+        }
+        let mut found = std::mem::take(&mut self.found);
+        found.sort_by(|a, b| b.1.total_cmp(&a.1));
+        found
+            .into_iter()
+            .map(|(word, logp)| (word, self.confidence(logp)))
+            .collect()
     }
-    if mass <= 0.0 {
-        return Ok(Vec::new());
-    }
-    found.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(found
-        .into_iter()
-        .map(|(word, logp)| (word, (logp.exp() / mass).min(1.0) as f32))
-        .collect())
 }
 
 /// The `k` highest `row[id]` over `ids`, best first.
@@ -457,6 +551,36 @@ mod tests {
             );
             assert!((0.0..=1.0).contains(conf));
         }
+    }
+
+    #[test]
+    fn resuming_matches_searching_for_all_alternatives_up_front() {
+        let entries: &[ToyEntry<'_>] = &[
+            (&[], &[(" dep", 0.5), (" de", 0.3), (" d", 0.1)]),
+            (&[" dep"], &[("loy", 0.6), ("end", 0.2)]),
+            (&[" de"], &[("p", 0.9)]),
+            (&[" de", "p"], &[("end", 0.8)]),
+            (&[" dep", "loy"], &[(".", 0.95)]),
+            (&[" de", "p", "end"], &[(".", 0.95)]),
+        ];
+        let mut eager = toy(entries);
+        let all = complete_nbest(&index(), SearchParams::default(), " dep", 3, &mut eager)
+            .expect("eager");
+        let mut lazy = toy(entries);
+        let mut search = Search::new(SearchParams::default(), " dep", 3);
+        search.run(&index(), 1, &mut lazy).expect("first");
+        let (word, confidence) = search.first().expect("a first completion");
+        assert_eq!(word, all[0].0);
+        assert!(confidence <= all[0].1, "{confidence} vs {}", all[0].1);
+        assert!(
+            lazy.calls < eager.calls,
+            "{} vs {}",
+            lazy.calls,
+            eager.calls
+        );
+        search.run(&index(), 3, &mut lazy).expect("resume");
+        assert_eq!(search.finish(3), all);
+        assert_eq!(lazy.calls, eager.calls);
     }
 
     #[test]

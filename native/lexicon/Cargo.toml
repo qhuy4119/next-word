@@ -1,0 +1,34 @@
+[package]
+name = "ghost-lexicon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Bundles the general-English prior built from src/dictionary/common-en.json so
+# a host without file access can start with `glx_new_default`.
+embedded-model = []
+# Offline evaluation and model-building binaries.
+tools = ["dep:serde_json"]
+
+[dependencies]
+libm = "=0.2.15"
+unicode-general-category = "=1.1.0"
+unicode-normalization = { version = "=0.1.25", default-features = false }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[bin]]
+name = "lexicon-eval"
+path = "src/bin/eval.rs"
+required-features = ["tools"]
+
+[[bin]]
+name = "lexicon-build-model"
+path = "src/bin/build_model.rs"
+required-features = ["tools"]

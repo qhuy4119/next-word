@@ -69,3 +69,42 @@ test("precomputed editor text still detects a paste marker", () => {
 test("curly apostrophes remain part of a prose completion prefix", () => {
   assert.deepEqual(queryFor(["don’"], 0, 4), { before: "", prefix: "don’" });
 });
+test("typing and erasing at the end keeps the prose mask identical to a full rescan", async () => {
+  const { ProseSource } = await import("../src/completion/prose-gate.ts");
+  const fragments = [
+    "word ", "café ", "don't ", "`code` ", "``", "`", "<b>", "</b>", "<br/>", "<!-- ",
+    " -->", "<div class='a'>", "</div>", "\n", "\n```ts\n", "\n```\n", "\n~~~\n", "```",
+    "<", ">", "'", "’", "  ", "\t",
+  ];
+  const typed = ["a", "é", "é", "'", "’", " ", "\t", "zz", "q q"];
+  let seed = 7;
+  const random = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31;
+    return seed % n;
+  };
+  const agree = (incremental: InstanceType<typeof ProseSource>, text: string) => {
+    const lines = text.split("\n");
+    const fresh = new ProseSource();
+    for (let line = 0; line < lines.length; line++)
+      for (let col = 0; col < lines[line]!.length; col++) {
+        const context = lineContext(lines, line, text);
+        assert.equal(
+          incremental.isProse(context, col, col + 1),
+          fresh.isProse(context, col, col + 1),
+          JSON.stringify({ text, line, col }),
+        );
+      }
+  };
+  for (let round = 0; round < 150; round++) {
+    let text = "";
+    for (let i = random(12); i > 0; i--) text += fragments[random(fragments.length)];
+    const incremental = new ProseSource();
+    agree(incremental, text);
+    for (let step = 0; step < 8; step++) {
+      if (random(3) === 0 && text.length)
+        text = text.slice(0, text.length - 1 - random(Math.min(3, text.length)));
+      else text += typed[random(typed.length)];
+      agree(incremental, text);
+    }
+  }
+});

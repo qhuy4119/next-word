@@ -28,6 +28,8 @@ import { createEventBus } from "@earendil-works/pi-coding-agent";
 import ghostAutocomplete from "../src/pi-autocomplete.ts";
 import type { Predictor } from "../src/completion/types.ts";
 import { GhostTextEditor } from "../src/editor/ghost-text-editor.ts";
+import { PersonalDictionaryStore } from "../src/dictionary/store.ts";
+import { LexiconTier } from "../src/lexicon/tier.ts";
 import { fileURLToPath } from "node:url";
 
 let stateDir: string;
@@ -119,7 +121,7 @@ for (const outcome of ["ready", "failure"] as const) {
       await extension.commands.get("autocomplete")!.handler("status", ctx as never);
       assert.match(
         notifications.pop()!,
-        /^Ghost: on; dictionary on \((loading|ready)\); model on \(preparing model\); learning on$/,
+        /^Ghost: on; dictionary on \((loading|ready)[^)]*\); model on \(preparing model\); learning on$/,
       );
       if (outcome === "ready") finish("model");
       else reject(new Error("offline"));
@@ -133,8 +135,8 @@ for (const outcome of ["ready", "failure"] as const) {
       assert.match(
         notifications.pop()!,
         outcome === "ready"
-          ? /^Ghost: on; dictionary on \((loading|ready)\); model on \(ready\); learning on$/
-          : /^Ghost: on; dictionary on \((loading|ready)\); model on \(unavailable: offline\); learning on$/,
+          ? /^Ghost: on; dictionary on \((loading|ready)[^)]*\); model on \(ready\); learning on$/
+          : /^Ghost: on; dictionary on \((loading|ready)[^)]*\); model on \(unavailable: offline\); learning on$/,
       );
     } finally {
       finish?.("model");
@@ -183,6 +185,7 @@ test("actual Pi factory wiring preserves host callbacks and delegated actions", 
     visible() {
       return "lo";
     },
+    painted() {},
     dismiss() {},
     accepted() {},
   };
@@ -337,4 +340,233 @@ test("replacing the custom editor aborts preparation and cannot overwrite replac
   assert.equal(factory, replacement);
   assert.deepEqual(notifications, []);
   await emit("session_shutdown", { type: "session_shutdown" });
+});
+
+class ModeEditor extends CustomEditor {
+  mode = "insert";
+  override render(width: number): string[] {
+    return [...super.render(width), " MODE "];
+  }
+}
+
+async function composedHost(
+  previous: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0],
+  prepare: () => Promise<string> = async () => "model",
+  common: [string, number][] = [],
+  loaded: Promise<void> = Promise.resolve(),
+  // Undefined pins these hosts to the JS dictionary, the tier used when the lexicon cannot load.
+  lexicon: () => LexiconTier | undefined = () => undefined,
+) {
+  let preparations = 0;
+  const engine: Predictor = {
+    async ready() {},
+    async complete(_before, prefix) {
+      return prefix === "zorb" ? { suffix: "ix", confidence: 1 } : null;
+    },
+    async observe() {},
+    async feedback() {},
+    async persist() {},
+    async close() {},
+  };
+  const extension = await loadExtensionFromFactory(
+    (pi) =>
+      ghostAutocomplete(pi, {
+        checkNative() {},
+        prepare() {
+          preparations++;
+          return prepare();
+        },
+        load() {
+          return engine;
+        },
+        createDictionary(onDiagnostic) {
+          const store = new PersonalDictionaryStore(join(stateDir, "composed.json"), {
+            common,
+            onDiagnostic,
+          });
+          const load = store.load.bind(store);
+          store.load = () => loaded.then(load);
+          return store;
+        },
+        createLexicon: lexicon,
+      }),
+    process.cwd(),
+    createEventBus(),
+    createExtensionRuntime(),
+  );
+  initTheme("dark", false);
+  const keys = new KeybindingsManager();
+  setKeybindings(keys);
+  const terminal = new ProcessTerminal();
+  terminal.write = () => {};
+  const tui = new TuiMainScreen(terminal);
+  tui.requestRender = () => {};
+  let factory = previous;
+  let editor: unknown;
+  const notifications: string[] = [];
+  const ctx = {
+    mode: "tui",
+    ui: {
+      getEditorComponent: () => factory,
+      // Pi builds the editor as soon as a factory is installed.
+      setEditorComponent(value: typeof factory) {
+        factory = value;
+        editor = value?.(tui, getEditorTheme(), keys);
+      },
+      setStatus() {},
+      notify(message: string) {
+        notifications.push(message);
+      },
+    },
+    sessionManager: { getSessionId: () => "composed" },
+  } as unknown as ExtensionContext;
+  const emit = async (name: string) => {
+    for (const handler of extension.handlers.get(name) ?? [])
+      await handler({ type: name }, ctx);
+  };
+  return {
+    emit,
+    notifications,
+    factory: () => factory,
+    editor: () => editor,
+    preparations: () => preparations,
+  };
+}
+
+test("a custom editor installed by another extension keeps its class and gains ghost text", async () => {
+  const previous: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0] = (
+    tui,
+    theme,
+    keys,
+  ) => new ModeEditor(tui, theme, keys);
+  const host = await composedHost(previous);
+  await host.emit("session_start");
+  try {
+    assert.notEqual(host.factory(), previous);
+    const editor = host.editor() as ModeEditor;
+    assert.ok(editor instanceof ModeEditor);
+    editor.focused = true;
+    editor.setText("zorb");
+    editor.render(40);
+    await new Promise((r) => setTimeout(r, 30));
+    const rows = editor.render(40);
+    assert.ok(rows.some((row) => row.includes("\x1b[2mix\x1b[22m")));
+    assert.equal(rows.at(-1), " MODE ");
+    editor.handleInput("\t");
+    assert.equal(editor.getText(), "zorbix");
+    assert.deepEqual(host.notifications, []);
+  } finally {
+    await host.emit("session_shutdown");
+  }
+  assert.equal(host.factory(), previous);
+});
+
+test("an editor without the text editing surface is left in place and the user is told", async () => {
+  const opaque = {
+    focused: false,
+    render: () => [""],
+    handleInput() {},
+    invalidate() {},
+  };
+  const previous: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0] = () =>
+    opaque as never;
+  const host = await composedHost(previous);
+  await host.emit("session_start");
+  try {
+    assert.equal(host.factory(), previous);
+    assert.equal(host.editor(), opaque);
+    assert.equal(host.preparations(), 0);
+    assert.equal(host.notifications.length, 1);
+    assert.match(host.notifications[0]!, /does not support/);
+  } finally {
+    await host.emit("session_shutdown");
+  }
+});
+
+test("a failed model leaves dictionary ghost text working in the installed editor", async () => {
+  let reject!: (error: Error) => void;
+  let load!: () => void;
+  const host = await composedHost(
+    undefined,
+    () => new Promise<string>((_resolve, fail) => (reject = fail)),
+    [["quokkas", 0.001]],
+    new Promise<void>((resolve) => (load = resolve)),
+  );
+  await host.emit("session_start");
+  try {
+    const editor = host.editor() as GhostTextEditor;
+    assert.ok(editor instanceof GhostTextEditor);
+    editor.focused = true;
+    // Typed before the dictionary finished loading: the load must reach the idle editor.
+    editor.setText("quok");
+    assert.ok(!editor.render(40).join("").includes("[2m"));
+    load();
+    reject(new Error("offline"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(host.notifications.length, 1);
+    assert.match(host.notifications[0]!, /offline/);
+    const rows = editor.render(40);
+    assert.ok(rows.some((row) => row.includes("[2mkas[22m")));
+    editor.handleInput("	");
+    assert.equal(editor.getText(), "quokkas");
+  } finally {
+    await host.emit("session_shutdown");
+  }
+  assert.equal(host.factory(), undefined);
+});
+
+test("a failed model leaves lexicon ghost text working in the installed editor", async () => {
+  let reject!: (error: Error) => void;
+  const lexicon = new LexiconTier(join(stateDir, "composed-lexicon.glxs"));
+  for (let i = 0; i < 3; i++) lexicon.learn("please deploy the service");
+  const host = await composedHost(
+    undefined,
+    () => new Promise<string>((_resolve, fail) => (reject = fail)),
+    [],
+    Promise.resolve(),
+    () => lexicon,
+  );
+  await host.emit("session_start");
+  try {
+    const editor = host.editor() as GhostTextEditor;
+    editor.focused = true;
+    reject(new Error("offline"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(host.notifications[0]!, /offline/);
+    editor.setText("please dep");
+    const rows = editor.render(40);
+    assert.ok(rows.some((row) => row.includes("[2mloy[22m")));
+    editor.handleInput("	");
+    assert.equal(editor.getText(), "please deploy");
+  } finally {
+    await host.emit("session_shutdown");
+  }
+});
+
+test("a ghost factory left installed by an earlier session is not wrapped again", async () => {
+  const first = await composedHost(undefined);
+  await first.emit("session_start");
+  const stale = first.factory();
+  const second = await composedHost(stale);
+  await second.emit("session_start");
+  try {
+    const editor = second.editor() as GhostTextEditor;
+    assert.ok(editor instanceof GhostTextEditor);
+    // Every ghost layer reads the lines once per edit.
+    let reads = 0;
+    const getLines = CustomEditor.prototype.getLines;
+    CustomEditor.prototype.getLines = function () {
+      reads++;
+      return getLines.call(this);
+    };
+    try {
+      editor.setText("one layer");
+    } finally {
+      CustomEditor.prototype.getLines = getLines;
+    }
+    assert.equal(reads, 1);
+  } finally {
+    await second.emit("session_shutdown");
+    await first.emit("session_shutdown");
+  }
 });

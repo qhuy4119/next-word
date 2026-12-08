@@ -3,15 +3,25 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { GhostTextEditor } from "./editor/ghost-text-editor.ts";
+import {
+  GhostTextEditor,
+  attachGhost,
+  canHostGhost,
+} from "./editor/ghost-text-editor.ts";
 import { GhostController } from "./completion/controller.ts";
 import { LazyPredictor } from "./runtime.ts";
 import { HybridPredictor } from "./completion/hybrid-predictor.ts";
 import { manageDictionary } from "./dictionary/menu.ts";
 import { PersonalDictionaryStore } from "./dictionary/store.ts";
+import { LexiconTier } from "./lexicon/tier.ts";
 import { ensureWeights } from "./model/weights.ts";
 import { loadPredictor, assertNativeAvailable } from "./native/load.ts";
-import { cacheRoot, stateDirectory, personalDictionaryPath } from "./paths.ts";
+import {
+  cacheRoot,
+  stateDirectory,
+  personalDictionaryPath,
+  lexiconStatePath,
+} from "./paths.ts";
 import type { Predictor } from "./completion/types.ts";
 import type { PredictorOptions } from "./native/types.ts";
 import type { WeightsOptions } from "./model/weights.ts";
@@ -20,6 +30,9 @@ type EditorFactory = Parameters<
   ExtensionContext["ui"]["setEditorComponent"]
 >[0];
 const commandName = "autocomplete";
+// Lets a later session find the editor this extension wrapped instead of wrapping its own
+// ghost factory a second time.
+const wrappedFactory = new WeakMap<object, EditorFactory>();
 const autocompleteActions = [
   ["status", "Show completion and learning status"],
   ["on", "Enable autocomplete"],
@@ -49,6 +62,11 @@ export interface GhostServices {
   createDictionary?(
     onDiagnostic: (message: string) => void,
   ): PersonalDictionaryStore;
+  /** Tier 1 beside `dictionary`; undefined runs on the JS dictionary alone. */
+  createLexicon?(
+    dictionary: PersonalDictionaryStore,
+    onDiagnostic: (message: string) => void,
+  ): LexiconTier | undefined;
 }
 export default function ghostAutocomplete(
   pi: ExtensionAPI,
@@ -90,6 +108,16 @@ export default function ghostAutocomplete(
         onDiagnostic: diagnostic,
       })
     );
+  }
+  function openLexicon(
+    store: PersonalDictionaryStore,
+    diagnostic: (message: string) => void,
+  ) {
+    if (services.createLexicon) return services.createLexicon(store, diagnostic);
+    return new LexiconTier(lexiconStatePath(store.filePath), {
+      legacy: () => store.readPersonalDictionary(),
+      onDiagnostic: diagnostic,
+    });
   }
   function dictionaryFor(ctx: ExtensionContext) {
     return dictionary ?? openDictionary((m) => ctx.ui.notify(m, "warning"));
@@ -220,6 +248,7 @@ export default function ghostAutocomplete(
       diagnostic,
       () => learningEnabled,
       sources,
+      openLexicon(dictionary, diagnostic),
     );
     controller = new GhostController(
       runtime,
@@ -231,20 +260,41 @@ export default function ghostAutocomplete(
     );
     const owned = controller;
     previous = ctx.ui.getEditorComponent();
+    const base =
+      previous && wrappedFactory.has(previous)
+        ? wrappedFactory.get(previous)
+        : previous;
+    let incompatible = false;
     factory = (tui, theme, keys) => {
       repaint = () => tui.requestRender();
-      return new GhostTextEditor(
-        tui,
-        theme,
+      const session = ctx.sessionManager.getSessionId();
+      if (!base)
+        return new GhostTextEditor(tui, theme, keys, undefined, owned, session);
+      const editor = base(tui, theme, keys);
+      if (!canHostGhost(editor)) {
+        incompatible = true;
+        return editor;
+      }
+      attachGhost(editor, {
         keys,
-        undefined,
-        owned,
-        ctx.sessionManager.getSessionId(),
-      );
+        controller: owned,
+        session,
+        requestRender: repaint,
+      });
+      return editor;
     };
+    wrappedFactory.set(factory, base);
     lease.factory = factory;
     status = "waiting for prose";
     ctx.ui.setEditorComponent(factory);
+    if (incompatible) {
+      ctx.ui.notify(
+        "Ghost text is off: the editor installed by another extension does not support it",
+        "warning",
+      );
+      await stop(ctx);
+      return;
+    }
     // Pi has no custom-editor disposal hook. Detect replacement without owning callbacks.
     lease.timer = setInterval(() => {
       if (!owns()) retire();
@@ -255,7 +305,7 @@ export default function ghostAutocomplete(
     void dictionary
       .load()
       .then(() => {
-        if (owns()) repaint();
+        if (owns()) owned.refresh();
       })
       .catch(() => {});
     await loadLearningPreference(ctx);
@@ -336,6 +386,7 @@ export default function ghostAutocomplete(
         if (sources[source] !== next) {
           sources[source] = next;
           controller?.reset();
+          controller?.refresh();
         }
         ctx.ui.notify(`Ghost ${source} suggestions ${sourceAction[2]}`, "info");
         return;
@@ -367,7 +418,10 @@ export default function ghostAutocomplete(
         const active = dictionary;
         const store = active ?? dictionaryFor(ctx);
         try {
-          await manageDictionary(ctx, store, learningEnabled, () => controller?.reset());
+          await manageDictionary(ctx, store, learningEnabled, () => {
+            controller?.reset();
+            controller?.refresh();
+          });
         } catch (error) {
           ctx.ui.notify(
             `Ghost dictionary menu failed: ${String(error)}`,
@@ -383,13 +437,17 @@ export default function ghostAutocomplete(
           if (runtime) await runtime.clearDictionary();
           else {
             const dictionary = dictionaryFor(ctx);
+            const lexicon = openLexicon(dictionary, (m) =>
+              ctx.ui.notify(m, "warning"),
+            );
             try {
-              await dictionary.clear();
+              await Promise.all([dictionary.clear(), lexicon?.clear()]);
             } finally {
-              await dictionary.close();
+              await Promise.all([dictionary.close(), lexicon?.close()]);
             }
           }
           controller?.reset();
+          controller?.refresh();
           ctx.ui.notify("Ghost personal dictionary cleared", "info");
         } catch (error) {
           ctx.ui.notify(

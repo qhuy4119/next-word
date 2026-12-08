@@ -1,0 +1,15 @@
+[package]
+name = "next-word-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "next-word-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+ghost-predictor = { path = "../predictor" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -141,9 +141,56 @@ test("mixed-language prompts produce Cyrillic ghost text without model inference
   const controller = new GhostController(f.hybrid, () => {});
   t.after(() => controller.dispose());
   const text = "Please перев";
-  const snapshot = { text, line: 0, col: text.length, session: "cyrillic" };
+  const snapshot = { revision: 1, line: 0, col: text.length, session: "cyrillic" };
   controller.update(snapshot, queryFor([text], 0, text.length));
   assert.equal(controller.visible(snapshot), "іряти");
   assert.equal((await f.hybrid.complete("Please ", "перев"))?.suffix, "іряти");
   assert.equal(f.calls(), 0);
+});
+test("model generations, cancellation and painted exposure pass through; a failing cancel disables only the model", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ghost-hybrid-cancel-"));
+  const dictionary = new PersonalDictionaryStore(join(dir, "dictionary.json"), {
+    common: [["because", 0.001]],
+  });
+  const seen: unknown[][] = [];
+  let failCancel = false;
+  const model: Predictor = {
+    async ready() {},
+    async complete(...args: unknown[]) {
+      seen.push(["complete", ...args]);
+      return null;
+    },
+    cancel(generation) {
+      seen.push(["cancel", generation]);
+      if (failCancel) throw new Error("engine gone");
+    },
+    painted(...args) {
+      seen.push(["painted", ...args]);
+    },
+    async observe() {},
+    async feedback() {},
+    async persist() {},
+    async close() {},
+  };
+  const diagnostics: string[] = [];
+  const hybrid = new HybridPredictor(model, dictionary, (m) => diagnostics.push(m));
+  t.after(async () => {
+    await hybrid.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await hybrid.ready();
+  await hybrid.completeFallback("x ", "zq", 4);
+  hybrid.cancel(4);
+  await hybrid.painted("x ", "zq", "ux");
+  failCancel = true;
+  hybrid.cancel(5);
+  assert.deepEqual(seen, [
+    ["complete", "x ", "zq", 4],
+    ["cancel", 4],
+    ["painted", "x ", "zq", "ux"],
+    ["cancel", 5],
+  ]);
+  assert.match(hybrid.modelStatus, /unavailable: engine gone/);
+  assert.equal(hybrid.fastComplete("", "becau")?.suffix, "se");
+  assert.equal(diagnostics.length, 1);
 });

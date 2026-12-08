@@ -96,3 +96,89 @@ async fn backlog_is_bounded_without_blocking_the_submitter() {
     );
     worker.close().await.unwrap();
 }
+/// Spins until stopped, like a long prefill, and reports how it ended.
+struct Slow;
+impl Predictor for Slow {
+    fn complete(&mut self, _q: &Query<'_>) -> Option<Suggestion> {
+        Some(Suggestion {
+            suffix: "x".into(),
+            confidence: 1.0,
+        })
+    }
+    fn complete_until(&mut self, q: &Query<'_>, stop: &dyn Fn() -> bool) -> Option<Suggestion> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if stop() {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        self.complete(q)
+    }
+    fn observe(&mut self, _p: &str) {}
+    fn feedback(&mut self, _q: &Query<'_>, _s: &str, _a: bool) {}
+    fn persist(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn cancel_reaches_running_and_queued_completions_outside_the_queue() {
+    let worker = Worker::spawn(|| Ok(Box::new(Slow))).unwrap();
+    let generations = Generations::default();
+    let complete = |generation: u64| {
+        let generations = generations.clone();
+        worker.run(move |engine| {
+            let query = Query {
+                before: "",
+                prefix: "de",
+            };
+            Ok(engine
+                .complete_until(&query, &|| generations.is_cancelled(generation))
+                .map(|s| s.suffix))
+        })
+    };
+    let started = std::time::Instant::now();
+    let canceller = generations.clone();
+    let (running, queued, cancelled) = tokio::join!(
+        complete(1),
+        complete(2),
+        tokio::task::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            canceller.cancel_through(2);
+        })
+    );
+    cancelled.unwrap();
+    assert_eq!(
+        running.unwrap(),
+        None,
+        "running request stopped, not failed"
+    );
+    assert_eq!(
+        queued.unwrap(),
+        None,
+        "queued request stopped before starting"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(!generations.is_cancelled(3), "newer requests stay live");
+    worker.close().await.unwrap();
+}
+#[tokio::test]
+async fn pending_count_follows_queued_jobs_until_they_start_or_drop() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (release, wait) = flume::bounded::<()>(1);
+    let worker = Worker::spawn(move || {
+        let _ = wait.recv();
+        Err("never opened".into())
+    })
+    .unwrap();
+    let pending = Pending::new(&count);
+    let job = worker.run(move |_| {
+        drop(pending);
+        Ok(())
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    release.send(()).unwrap();
+    assert!(job.await.is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 0, "dropped unrun");
+    worker.close().await.unwrap();
+}

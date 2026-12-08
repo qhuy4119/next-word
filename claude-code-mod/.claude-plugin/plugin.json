@@ -1,0 +1,23 @@
+{
+  "name": "next-word",
+  "version": "0.1.0",
+  "description": "Local ghost-text word completion in the prompt box, from a private on-device model",
+  "author": {
+    "name": "Huy Nguyen"
+  },
+  "repository": "https://github.com/qhuy4119/next-word",
+  "userConfig": {
+    "modelDir": {
+      "type": "string",
+      "title": "Model directory",
+      "description": "Folder holding config.json, tokenizer.json and SmolLM2-135M.Q8_0.gguf. Empty: the NEXT_WORD_MODEL_DIR environment variable.",
+      "default": ""
+    },
+    "sidecarPath": {
+      "type": "string",
+      "title": "Sidecar binary",
+      "description": "Path to next-word-sidecar(.exe). Empty: native/ in this plugin's folder, then the repository's native/target/release build.",
+      "default": ""
+    }
+  }
+}

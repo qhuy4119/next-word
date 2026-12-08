@@ -6,8 +6,14 @@ import type {
   Suggestion,
   Snapshot,
 } from "../src/completion/types.ts";
+// The same text always maps to the same revision, as it does within one editor.
+const revisions = new Map<string, number>();
+const revision = (text: string) => {
+  if (!revisions.has(text)) revisions.set(text, revisions.size + 1);
+  return revisions.get(text)!;
+};
 const snap = (text = "hel", session = "one"): Snapshot => ({
-  text,
+  revision: revision(text),
   line: 0,
   col: text.length,
   session,
@@ -96,8 +102,10 @@ test("projection and divergence feedback once; reject malformed outputs", async 
   f.replies.shift()!({ suffix: "lo", confidence: 1 });
   await tick();
   assert.equal(f.controller.visible(s), "lo");
+  f.controller.painted(s, "lo");
   f.controller.update(snap("hell"), { before: "", prefix: "hell" });
   assert.equal(f.controller.visible(snap("hell")), "o");
+  f.controller.painted(snap("hell"), "o");
   f.controller.update(snap("help"), { before: "", prefix: "help" });
   f.controller.update(snap("help"), { before: "", prefix: "help" });
   assert.deepEqual(f.feedback, [false]);
@@ -176,6 +184,7 @@ test("fast dictionary hit bypasses active LLM and survives late results and Esca
   f.controller.update(snap("hel"), { before: "", prefix: "hel" });
   f.controller.update(snap("becau"), { before: "", prefix: "becau" });
   assert.equal(f.controller.visible(snap("becau")), "se");
+  f.controller.painted(snap("becau"), "se");
   assert.deepEqual(f.calls, ["hel"]);
   f.replies.shift()!({ suffix: "lo", confidence: 1 });
   await tick();
@@ -193,6 +202,7 @@ test("projected dictionary suffix disappears when its source no longer supports 
     available && prefix === "hel" ? { suffix: "lo", confidence: 1 } : undefined;
   f.controller.update(snap("hel"), { before: "", prefix: "hel" });
   assert.equal(f.controller.visible(snap("hel")), "lo");
+  f.controller.painted(snap("hel"), "lo");
   f.controller.update(snap("hell"), { before: "", prefix: "hell" });
   assert.equal(f.controller.visible(snap("hell")), "o");
   available = false;
@@ -210,6 +220,7 @@ test("dictionary ready after an in-flight miss wins for the same snapshot", asyn
   f.replies.shift()!({ suffix: "wrong", confidence: 1 });
   await tick();
   assert.equal(f.controller.visible(snap("becau")), "se");
+  f.controller.painted(snap("becau"), "se");
   f.controller.accepted(snap("becau"));
   f.controller.accepted(snap("becau"));
   assert.deepEqual(f.feedback, [true]);
@@ -226,4 +237,109 @@ test("fast source cannot bypass suffix validation", () => {
     f.controller.update(snap(), { before: "", prefix: "hel" });
     assert.equal(f.controller.visible(snap()), null);
   }
+});
+
+test("only painted suggestions count as shown", async () => {
+  const f = setup();
+  const painted: string[] = [];
+  f.backend.painted = (before, prefix, suffix) => {
+    painted.push(`${before}|${prefix}|${suffix}`);
+  };
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  f.replies.shift()!({ suffix: "lo", confidence: 1 });
+  await tick();
+  assert.equal(f.controller.visible(snap("hel")), "lo");
+  f.controller.update(snap("hex"), { before: "", prefix: "hex" });
+  assert.deepEqual(f.feedback, []);
+  assert.deepEqual(painted, []);
+
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  f.replies.shift()!({ suffix: "lo", confidence: 1 });
+  await tick();
+  f.controller.painted(snap("hel"), "lo");
+  f.controller.painted(snap("hel"), "lo");
+  assert.deepEqual(painted, ["|hel|lo"]);
+  f.controller.update(snap("hell"), { before: "", prefix: "hell" });
+  assert.equal(f.controller.visible(snap("hell")), "o");
+  f.controller.painted(snap("hell"), "o");
+  assert.deepEqual(painted, ["|hel|lo"]);
+  f.controller.update(snap("helm"), { before: "", prefix: "helm" });
+  assert.deepEqual(f.feedback, [false]);
+});
+
+test("painted reports ignore stale snapshots and dictionary suggestions skip the model", () => {
+  const f = setup();
+  const painted: string[] = [];
+  f.backend.painted = (_before, prefix, suffix) => {
+    painted.push(prefix + suffix);
+  };
+  f.backend.fastComplete = (_before, prefix) =>
+    prefix === "becau" ? { suffix: "se", confidence: 1 } : undefined;
+  f.controller.update(snap("becau"), { before: "", prefix: "becau" });
+  f.controller.painted(snap("becaus"), "se");
+  f.controller.painted(snap("becau"), "xx");
+  f.controller.update(snap("becax"), { before: "", prefix: "becax" });
+  assert.deepEqual(f.feedback, []);
+  f.controller.update(snap("becau"), { before: "", prefix: "becau" });
+  f.controller.painted(snap("becau"), "se");
+  f.controller.accepted(snap("becau"));
+  assert.deepEqual(f.feedback, [true]);
+  assert.deepEqual(painted, []);
+});
+
+function cancellable() {
+  const f = setup();
+  const generations: (number | undefined)[] = [];
+  const cancelled: number[] = [];
+  f.backend.complete = (_before, prefix, generation) => {
+    f.calls.push(prefix);
+    generations.push(generation);
+    return new Promise((r) => f.replies.push(r));
+  };
+  f.backend.cancel = (generation) => {
+    cancelled.push(generation);
+  };
+  return { ...f, generations, cancelled };
+}
+
+test("a newer query cancels the stale in-flight request by its own generation", async () => {
+  const f = cancellable();
+  f.controller.update(snap("he"), { before: "", prefix: "he" });
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  f.controller.update(snap("hell"), { before: "", prefix: "hell" });
+  assert.deepEqual(f.cancelled, [1]);
+  f.replies.shift()!(null);
+  await tick();
+  assert.deepEqual(f.calls, ["he", "hell"]);
+  f.controller.dismiss(snap("hell"));
+  assert.deepEqual(f.cancelled, [1, 2]);
+  f.replies.shift()!({ suffix: "o", confidence: 1 });
+  await tick();
+  assert.equal(f.controller.visible(snap("hell")), null);
+  f.controller.update(snap("hello"), { before: "", prefix: "hello" });
+  assert.deepEqual(f.generations, [1, 2, 3]);
+});
+
+test("a cancelled request is not cached and is asked again when its text returns", async () => {
+  const f = cancellable();
+  f.controller.update(snap("he"), { before: "", prefix: "he" });
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  f.controller.update(snap("he"), { before: "", prefix: "he" });
+  f.replies.shift()!({ suffix: "wrong", confidence: 1 });
+  await tick();
+  assert.equal(f.controller.visible(snap("he")), null);
+  assert.deepEqual(f.calls, ["he", "he"]);
+  f.replies.shift()!({ suffix: "llo", confidence: 1 });
+  await tick();
+  assert.equal(f.controller.visible(snap("he")), "llo");
+  assert.equal(f.updates(), 1);
+});
+
+test("leaving the word cancels its in-flight request; same-word repeats do not", () => {
+  const f = cancellable();
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  f.controller.update(snap("hel"), { before: "", prefix: "hel" });
+  assert.deepEqual(f.cancelled, []);
+  f.controller.update(snap("hel "), undefined);
+  assert.deepEqual(f.cancelled, [1]);
 });

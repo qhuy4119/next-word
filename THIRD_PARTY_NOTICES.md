@@ -20,3 +20,7 @@ by Robyn Speer and is licensed CC BY-SA 4.0. See
 `src/dictionary/PROVENANCE.md`, `src/dictionary/provenance.json`,
 `licenses/wordfreq-NOTICE.md`, and `licenses/wordfreq-CC-BY-SA-4.0.txt`.
 This data license is separate from the plugin code license.
+
+The tier-1 lexicon prior `common-en.glxm` (in `native/lexicon/model/`, `src/lexicon/` and
+`claude-code-mod/lexicon/`) is built from that same asset and carries the same CC BY-SA 4.0
+license and attribution; `common-en.NOTICE.md` ships beside each copy.

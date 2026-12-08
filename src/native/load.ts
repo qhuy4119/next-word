@@ -1,5 +1,8 @@
-import type { Predictor } from "./types.ts";
-import type { PredictorOptions } from "./types.ts";
+import type {
+  NativeTextPredictor,
+  Predictor,
+  PredictorOptions,
+} from "./types.ts";
 import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 const require = createRequire(import.meta.url);
@@ -46,7 +49,7 @@ export function loadPredictor(options: PredictorOptions): Predictor {
     );
   try {
     const native = require(local || platformPackage()) as {
-      TextPredictor: new (options: PredictorOptions) => Predictor;
+      TextPredictor: new (options: PredictorOptions) => NativeTextPredictor;
     };
     return new native.TextPredictor(options);
   } catch (cause) {

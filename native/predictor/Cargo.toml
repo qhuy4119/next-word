@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Engine internals for native/bench: work counters, thread control, raw decoder.
+bench = []
+
 [dependencies]
 anyhow.workspace = true
 rayon.workspace = true

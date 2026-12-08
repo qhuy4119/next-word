@@ -23,6 +23,7 @@ use std::{
 use super::{
     config::{Decoder, KvRow, LlamaConfig, LlamaWeights, Proj},
     gguf::{Q8_BLOCK as BLOCK, Q8Blocks},
+    kernels::{self, dot_f32, dot4},
 };
 
 /// Row-major matrix of 8-bit blocks with one f32 scale per block.
@@ -50,80 +51,23 @@ impl Q8 {
 
     /// `row_j · x`.
     #[inline]
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
-    )]
     fn dot(&self, j: usize, x: &[f32]) -> f32 {
         let per = self.blocks_per_row();
-        let quants = &self.quants[j * per..(j + 1) * per];
-        let scales = &self.scales[j * per..(j + 1) * per];
-        let (xs, _) = x.as_chunks::<BLOCK>();
-        // Lane-wise accumulators keep the reduction order fixed per lane, so
-        // the compiler vectorizes without reassociating float adds.
-        let mut acc = [0f32; 8];
-        for ((q, x), &scale) in quants.iter().zip(xs).zip(scales) {
-            let mut block = [0f32; 8];
-            for (qc, xc) in q.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
-                for k in 0..8 {
-                    block[k] += f32::from(qc[k]) * xc[k];
-                }
-            }
-            for k in 0..8 {
-                acc[k] += scale * block[k];
-            }
-        }
-        acc.iter().sum()
+        kernels::dot_q8(
+            &self.quants[j * per..(j + 1) * per],
+            &self.scales[j * per..(j + 1) * per],
+            x,
+        )
     }
 
     fn dequantize_row(&self, j: usize, out: &mut [f32]) {
         let per = self.blocks_per_row();
-        for (b, chunk) in out.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-            let scale = self.scales[j * per + b];
-            for (o, &q) in chunk.iter_mut().zip(&self.quants[j * per + b]) {
-                *o = f32::from(q) * scale;
-            }
-        }
+        kernels::dequantize(
+            &self.quants[j * per..(j + 1) * per],
+            &self.scales[j * per..(j + 1) * per],
+            out,
+        );
     }
-}
-
-/// `a · b` with lane-wise accumulators.
-#[inline]
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
-)]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for k in 0..8 {
-            acc[k] += x[k] * y[k];
-        }
-    }
-    acc.iter().sum()
-}
-
-/// `a · b[t]` for four rows of `b` at once: independent accumulator chains
-/// keep the multiply and add pipes busy (the multi-token path is
-/// compute-bound).
-#[inline]
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
-)]
-fn dot4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] {
-    let (a, _) = a.as_chunks::<8>();
-    let b = b.map(|row| row.as_chunks::<8>().0);
-    assert!(b.iter().all(|row| row.len() == a.len()));
-    let mut acc = [[0f32; 8]; 4];
-    for (i, x) in a.iter().enumerate() {
-        for (acc, row) in acc.iter_mut().zip(&b) {
-            for k in 0..8 {
-                acc[k] += x[k] * row[i][k];
-            }
-        }
-    }
-    acc.map(|lanes| lanes.iter().sum())
 }
 
 /// `w_j · input[l]` for every token row `l < n` of `input`, reported through
@@ -330,6 +274,8 @@ struct Pass {
     n: usize,
     keep_from: usize,
     threads: usize,
+    /// Every token sits at `pos` and attends to the cache and itself only.
+    siblings: bool,
 }
 
 /// Buffers of one forward pass, shared by its workers.
@@ -355,12 +301,16 @@ struct Buffers<'a> {
 }
 
 impl CpuLlama {
-    /// Load `weights` and start the worker pool.
+    /// Load `weights` and start the worker pool; `threads` overrides the
+    /// default worker count.
     ///
     /// # Errors
     /// Fails for missing, mistyped, or mis-shaped tensors and when no worker
     /// thread can be spawned.
-    pub fn load(mut weights: LlamaWeights<impl Read + Seek>) -> anyhow::Result<Self> {
+    pub fn load(
+        mut weights: LlamaWeights<impl Read + Seek>,
+        threads: Option<usize>,
+    ) -> anyhow::Result<Self> {
         let config = weights.config().clone();
         let c = &config;
         let embed = Q8::new(&weights.embedding()?);
@@ -382,9 +332,11 @@ impl CpuLlama {
         let (cos, sin) = c.rope_tables();
         // Batch-1 mat-vecs saturate memory bandwidth well before all cores,
         // and every barrier waits for the slowest worker (efficiency cores).
-        let threads = std::thread::available_parallelism()
-            .map_or(4, usize::from)
-            .clamp(1, 8);
+        let threads = threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .clamp(1, 8)
+        });
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("pi-smollm-{i}"))
@@ -407,7 +359,12 @@ impl CpuLlama {
         })
     }
 
-    fn forward_inner(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>> {
+    fn forward_inner(
+        &mut self,
+        tokens: &[u32],
+        keep_from: usize,
+        siblings: bool,
+    ) -> anyhow::Result<Vec<f32>> {
         let c = &self.weights.config;
         let (pos, n) = (self.len, tokens.len());
         anyhow::ensure!(
@@ -452,13 +409,14 @@ impl CpuLlama {
             n,
             keep_from,
             threads,
+            siblings,
         };
         let barrier = Barrier::new(threads);
         let weights = &self.weights;
         self.pool
             .broadcast(|ctx| weights.work(ctx.index(), pass, &buffers, &barrier));
         drop(buffers);
-        self.len = pos + n;
+        self.len = if siblings { pos } else { pos + n };
         Ok(logits)
     }
 }
@@ -476,6 +434,7 @@ impl Weights {
             n,
             keep_from,
             threads,
+            siblings,
         } = pass;
         let (hidden, inter, vocab) = (c.hidden_size, c.intermediate_size, c.vocab_size);
         let (heads, kv_heads, head_dim) =
@@ -515,7 +474,7 @@ impl Weights {
             matmul(&layer.qkv, &b.h, &b.qkv, &mut row);
             barrier.wait();
             for l in my_tokens.clone() {
-                let at = (pos + l) * half;
+                let at = (pos + if siblings { 0 } else { l }) * half;
                 // SAFETY: token rows are this worker's in this step, and so are
                 // the KV positions they fill.
                 let (q_row, keys, values) = unsafe {
@@ -546,42 +505,36 @@ impl Weights {
             let mut scores = Vec::new();
             for slot in share(n * heads, tid, threads) {
                 let (l, head) = (slot / heads, slot % heads);
-                let visible = pos + l + 1;
+                let visible = if siblings { pos } else { pos + l + 1 };
                 let offset = (head / group) * head_dim;
+                let own = (pos + l) * kv_width..(pos + l + 1) * kv_width;
                 // SAFETY: queries and KV rows were written before the barrier;
                 // the output slot is this worker's.
-                let (q, keys, values, out) = unsafe {
+                let (q, keys, values, own, out) = unsafe {
                     (
                         b.qkv.get(
                             l * qkv_width + head * head_dim..l * qkv_width + (head + 1) * head_dim,
                         ),
                         b.keys[index].get(0..visible * kv_width),
                         b.values[index].get(0..visible * kv_width),
+                        siblings.then(|| {
+                            (
+                                b.keys[index].get(own.clone()),
+                                b.values[index].get(own.clone()),
+                            )
+                        }),
                         b.attended.get_mut(slot * head_dim..(slot + 1) * head_dim),
                     )
                 };
-                scores.clear();
-                scores.extend(
-                    keys.chunks_exact(kv_width)
-                        .map(|k| dot_f32(q, &k[offset..offset + head_dim]) * scale),
+                kernels::attend(
+                    q,
+                    (keys, values),
+                    own,
+                    (kv_width, offset),
+                    scale,
+                    &mut scores,
+                    out,
                 );
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0f32;
-                for s in &mut scores {
-                    *s = (*s - max).exp();
-                    sum += *s;
-                }
-                out.fill(0.0);
-                #[allow(
-                    clippy::suboptimal_flops,
-                    reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
-                )]
-                for (&p, v) in scores.iter().zip(values.chunks_exact(kv_width)) {
-                    let w = p / sum;
-                    for (o, &vv) in out.iter_mut().zip(&v[offset..offset + head_dim]) {
-                        *o += w * vv;
-                    }
-                }
             }
             barrier.wait();
             matmul(&layer.out, &b.attended, &b.proj, &mut row);
@@ -687,6 +640,22 @@ impl Weights {
     }
 }
 
+impl CpuLlama {
+    /// Keys and values stored at position `at` (which may lie past the
+    /// cached length, where a sibling pass leaves them).
+    fn kv_row(&self, at: usize) -> KvRow {
+        let c = &self.weights.config;
+        let width = c.num_key_value_heads * c.head_dim();
+        let at = at * width..(at + 1) * width;
+        let mut row = Vec::with_capacity(2 * width * self.keys.len());
+        for (keys, values) in self.keys.iter().zip(&self.values) {
+            row.extend_from_slice(&keys[at.clone()]);
+            row.extend_from_slice(&values[at.clone()]);
+        }
+        KvRow::Host(row.into())
+    }
+}
+
 impl Decoder for CpuLlama {
     fn vocab_size(&self) -> usize {
         self.weights.config.vocab_size
@@ -698,15 +667,24 @@ impl Decoder for CpuLlama {
 
     fn last_kv(&self) -> anyhow::Result<KvRow> {
         anyhow::ensure!(self.len > 0, "empty KV cache");
-        let c = &self.weights.config;
-        let width = c.num_key_value_heads * c.head_dim();
-        let at = (self.len - 1) * width..self.len * width;
-        let mut row = Vec::with_capacity(2 * width * self.keys.len());
-        for (keys, values) in self.keys.iter().zip(&self.values) {
-            row.extend_from_slice(&keys[at.clone()]);
-            row.extend_from_slice(&values[at.clone()]);
+        Ok(self.kv_row(self.len - 1))
+    }
+
+    fn forward_siblings(&mut self, tokens: &[u32]) -> anyhow::Result<(Vec<f32>, Vec<KvRow>)> {
+        anyhow::ensure!(!tokens.is_empty(), "nothing to score");
+        let pos = self.len;
+        match self.forward_inner(tokens, 0, true) {
+            Ok(rows) => Ok((
+                rows,
+                (pos..pos + tokens.len())
+                    .map(|at| self.kv_row(at))
+                    .collect(),
+            )),
+            Err(error) => {
+                self.len = 0;
+                Err(error)
+            }
         }
-        Ok(KvRow::Host(row.into()))
     }
 
     fn restore(&mut self, at: usize, row: &KvRow) -> anyhow::Result<()> {
@@ -735,7 +713,7 @@ impl Decoder for CpuLlama {
 
     fn forward(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>> {
         anyhow::ensure!(keep_from < tokens.len(), "nothing to score");
-        let result = self.forward_inner(tokens, keep_from);
+        let result = self.forward_inner(tokens, keep_from, false);
         if result.is_err() {
             self.len = 0;
         }
@@ -751,7 +729,7 @@ pub(super) mod tests {
     };
 
     pub fn random(vocab: usize, seed: u64) -> CpuLlama {
-        CpuLlama::load(random_weights(&tiny_config(vocab), seed)).expect("random llama")
+        CpuLlama::load(random_weights(&tiny_config(vocab), seed), None).expect("random llama")
     }
 
     fn close(a: &[f32], b: &[f32]) -> bool {
@@ -778,6 +756,25 @@ pub(super) mod tests {
         assert!(close(&rest, &full[4 * vocab..]));
         let row_sum: f32 = rest[..vocab].iter().map(|lp| lp.exp()).sum();
         assert!((row_sum - 1.0).abs() < 1e-4, "log-probs are normalized");
+    }
+
+    #[test]
+    fn siblings_match_scoring_each_alternative_alone() {
+        let vocab = 12;
+        let mut model = random(vocab, 4);
+        model.forward(&[1, 7, 3], 2).expect("prefix");
+        let (rows, kv) = model.forward_siblings(&[9, 4, 2]).expect("siblings");
+        assert_eq!(model.len, 3, "the cache is unchanged");
+        for (k, &token) in [9u32, 4, 2].iter().enumerate() {
+            model.truncate(3);
+            let alone = model.forward(&[token], 0).expect("alone");
+            assert!(
+                close(&rows[k * vocab..(k + 1) * vocab], &alone),
+                "sibling {k}"
+            );
+            let (KvRow::Host(a), KvRow::Host(b)) = (&kv[k], model.last_kv().expect("kv"));
+            assert!(close(a, &b), "sibling {k} KV");
+        }
     }
 
     #[test]

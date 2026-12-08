@@ -1,10 +1,10 @@
 {
-  "name": "pi-autocomplete",
+  "name": "next-word",
   "version": "0.1.2",
-  "description": "Local, private ghost-text word autocomplete for Pi with a personal dictionary and SmolLM2 fallback",
+  "description": "Local, private ghost-text word completion for Claude Code and Pi, with a word n-gram first tier and a SmolLM2 fallback",
   "repository": {
     "type": "git",
-    "url": "https://github.com/softsock/pi-autocomplete.git"
+    "url": "https://github.com/qhuy4119/next-word.git"
   },
   "type": "module",
   "license": "MIT",
@@ -59,8 +59,8 @@
     "prettier": "3.6.2",
     "typescript": "7.0.2"
   },
-  "homepage": "https://github.com/softsock/pi-autocomplete#readme",
+  "homepage": "https://github.com/qhuy4119/next-word#readme",
   "bugs": {
-    "url": "https://github.com/softsock/pi-autocomplete/issues"
+    "url": "https://github.com/qhuy4119/next-word/issues"
   }
 }

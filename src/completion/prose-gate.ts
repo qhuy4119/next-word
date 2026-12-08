@@ -65,12 +65,20 @@ export function lineContext(
 }
 
 /**
+ * Characters that cannot open, close or extend a markdown or HTML construct when added to
+ * or removed from the end of the text, so they never change the mask of earlier text.
+ */
+const INERT_TAIL = /^[\p{L}\p{M}'’ \t]+$/u;
+
+/**
  * Memoized whole-buffer prose mask: answers whether a line range is prose in
  * the context of the full editor text (fenced code spans lines).
  */
 export class ProseSource {
   #text = "";
   #mask = "";
+  /** Whether a character appended to `#text` would fall inside a masked region. */
+  #endMasked = false;
   #lineOffsets: number[] = [];
 
   /** True when `[startCol, endCol)` of `context.line` is prose and the buffer is within the caps. */
@@ -103,9 +111,17 @@ export class ProseSource {
   }
 
   #prepare(context: SpellingDecorationContext): void {
-    if (this.#text === context.editorText) return;
-    this.#text = context.editorText;
-    this.#mask = maskNonProse(context.editorText);
+    const text = context.editorText;
+    if (this.#text === text) return;
+    // Typing or erasing letters at the end of the buffer is the common keystroke; it
+    // reuses the existing mask instead of rescanning the whole buffer.
+    if (!this.#extendAtEnd(text)) {
+      // The probe letter reports how an appended character would be masked.
+      const probe = maskNonProse(text + "a");
+      this.#mask = probe.slice(0, -1);
+      this.#endMasked = probe.endsWith(" ");
+    }
+    this.#text = text;
     // oxlint-disable-next-line unicorn/no-new-array -- length preallocation
     this.#lineOffsets = new Array<number>(context.lines.length);
     let offset = 0;
@@ -113,5 +129,20 @@ export class ProseSource {
       this.#lineOffsets[line] = offset;
       offset += (context.lines[line]?.length ?? 0) + 1;
     }
+  }
+
+  #extendAtEnd(text: string): boolean {
+    const known = this.#text;
+    if (!known) return false;
+    if (text.length > known.length) {
+      const tail = text.slice(known.length);
+      if (!INERT_TAIL.test(tail) || !text.startsWith(known)) return false;
+      this.#mask += this.#endMasked ? " ".repeat(tail.length) : tail;
+      return true;
+    }
+    if (!INERT_TAIL.test(known.slice(text.length)) || !known.startsWith(text))
+      return false;
+    this.#mask = this.#mask.slice(0, text.length);
+    return true;
   }
 }

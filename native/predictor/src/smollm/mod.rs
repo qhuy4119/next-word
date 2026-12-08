@@ -1,7 +1,10 @@
 //! CPU-only SmolLM2; algorithm and original unit tests retained from pinned OMP.
+#[cfg(feature = "bench")]
+pub mod bench;
 mod config;
 mod cpu;
 mod gguf;
+mod kernels;
 mod search;
 mod session;
 mod tokenizer;
@@ -17,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use self::{
     config::{Decoder, LlamaConfig, LlamaWeights},
     cpu::CpuLlama,
-    search::{SearchParams, TokenIndex},
-    session::Session,
+    search::{Search, SearchParams, TokenIndex},
+    session::{Cancelled, Session, Stoppable, never},
     tokenizer::Tokenizer,
 };
 use crate::{
@@ -38,9 +41,6 @@ const ANCHOR_EVERY: u32 = 16;
 const MEMORY_UNITS: usize = 1500;
 /// Memory size that triggers a trim back to [`MEMORY_UNITS`].
 const MEMORY_MAX_UNITS: usize = 2500;
-/// Typed-past exclusion threshold τ: a suggestion at or above it counts as
-/// shown. Equals the tuned show threshold (the research operating point).
-const TYPED_PAST: f32 = 0.15;
 /// Default [`Config::show_threshold`].
 const SHOW_THRESHOLD: f32 = 0.15;
 /// Alternatives searched so typed-past exclusion has a fallback.
@@ -59,6 +59,10 @@ const STATE_VERSION: u32 = 1;
 /// Fails when `model_dir` is unset, the weights or tokenizer cannot be
 /// loaded, or the persisted memory is corrupt.
 pub fn open(config: &Config) -> anyhow::Result<Box<dyn Predictor>> {
+    Ok(Box::new(open_engine(config, None)?))
+}
+
+fn open_engine(config: &Config, threads: Option<usize>) -> anyhow::Result<SmolLm> {
     let model_dir = config
         .model_dir
         .as_deref()
@@ -66,19 +70,22 @@ pub fn open(config: &Config) -> anyhow::Result<Box<dyn Predictor>> {
     let llama = LlamaConfig::load(&model_dir.join("config.json"))?;
     let bos = llama.bos_token_id.unwrap_or(0);
     let weights = LlamaWeights::open(&model_dir.join(WEIGHTS_FILE), llama)?;
-    let decoder = load_decoder(weights)?;
-    Ok(Box::new(SmolLm::open(
+    let decoder = load_decoder(weights, threads)?;
+    SmolLm::open(
         model_dir,
         &config.state_dir,
         config.show_threshold,
         decoder,
         bos,
-    )?))
+    )
 }
 
 /// Portable CPU decoder on every platform.
-fn load_decoder(weights: LlamaWeights<std::fs::File>) -> anyhow::Result<Box<dyn Decoder>> {
-    Ok(Box::new(CpuLlama::load(weights)?))
+fn load_decoder(
+    weights: LlamaWeights<std::fs::File>,
+    threads: Option<usize>,
+) -> anyhow::Result<Box<dyn Decoder>> {
+    Ok(Box::new(CpuLlama::load(weights, threads)?))
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -222,25 +229,38 @@ struct State {
     recent: Vec<String>,
 }
 
-/// Words offered (confidence ≥ τ) while the current word is typed.
+/// Words painted while the current word is typed. A word the user kept
+/// typing past is not offered again for that word.
 #[derive(Default)]
 struct Shown {
     before: String,
-    prefix_units: usize,
+    /// Prefix at the latest paint.
+    prefix: String,
     words: HashSet<String>,
 }
 
 impl Shown {
-    /// A new word starts when `before` changes or the prefix stops growing.
-    fn track(&mut self, before: &str, prefix: &str) {
-        let units = utf16_len(prefix);
-        if before != self.before || units <= self.prefix_units {
+    /// Whether `query` continues the word of the latest paint: same `before`,
+    /// and the prefix extends the painted one. A shorter prefix is a new
+    /// word (backspace or retype).
+    fn continues(&self, query: &Query<'_>) -> bool {
+        query.before == self.before && query.prefix.starts_with(self.prefix.as_str())
+    }
+
+    /// `prefix + suffix` was painted and the user has typed past its prefix.
+    fn typed_past(&self, query: &Query<'_>, suffix: &str) -> bool {
+        query.prefix.len() > self.prefix.len()
+            && self.continues(query)
+            && self.words.contains(&Self::key(query.prefix, suffix))
+    }
+
+    fn paint(&mut self, query: &Query<'_>, suffix: &str) {
+        if !self.continues(query) {
             self.words.clear();
-            if before != self.before {
-                before.clone_into(&mut self.before);
-            }
+            query.before.clone_into(&mut self.before);
         }
-        self.prefix_units = units;
+        query.prefix.clone_into(&mut self.prefix);
+        self.words.insert(Self::key(query.prefix, suffix));
     }
 
     fn key(prefix: &str, suffix: &str) -> String {
@@ -263,6 +283,7 @@ struct SmolLm {
     shown: Shown,
     word: Option<Word>,
     show_threshold: f32,
+    search: SearchParams,
     state_dir: PathBuf,
 }
 
@@ -306,16 +327,13 @@ impl SmolLm {
             shown: Shown::default(),
             word: None,
             show_threshold: show_threshold.unwrap_or(SHOW_THRESHOLD),
+            search: SearchParams::default(),
             state_dir: state_dir.to_owned(),
         })
     }
 
-    fn try_complete(&mut self, query: &Query<'_>) -> anyhow::Result<Option<Suggestion>> {
-        let prefix = query.prefix;
-        if prefix.is_empty() {
-            return Ok(None);
-        }
-        self.shown.track(query.before, prefix);
+    /// Re-tokenize the head after a memory change; it is scored lazily.
+    fn refresh_head(&mut self) {
         if std::mem::take(&mut self.memory.dirty) {
             let mut head = vec![self.bos];
             head.extend(
@@ -326,6 +344,36 @@ impl SmolLm {
             self.session.set_head(head);
             self.word = None;
         }
+    }
+
+    fn try_warm(&mut self, before: &str, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+        if stop() {
+            return Err(Cancelled.into());
+        }
+        self.refresh_head();
+        if before.is_empty() {
+            return self.session.warm_head(stop);
+        }
+        // The last token may merge with the next word, so it is left to the
+        // word's own token-healed prefill.
+        let mut ids = self.tokenizer.encode(context_window(before)).ids;
+        ids.pop();
+        self.session.warm_context(&ids, stop)
+    }
+
+    fn try_complete(
+        &mut self,
+        query: &Query<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Option<Suggestion>> {
+        let prefix = query.prefix;
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        if stop() {
+            return Err(Cancelled.into());
+        }
+        self.refresh_head();
         let context = context_window(query.before);
         if self
             .word
@@ -333,7 +381,7 @@ impl SmolLm {
             .is_none_or(|word| word.context != context)
         {
             let (ids, lead) = heal(&self.tokenizer, context, prefix);
-            self.session.set_context(&ids)?;
+            self.session.set_context(&ids, stop)?;
             self.word = Some(Word {
                 context: context.to_owned(),
                 lead,
@@ -341,36 +389,52 @@ impl SmolLm {
         }
         let lead = self.word.as_ref().map_or("", |word| word.lead.as_str());
         let target = format!("{lead}{prefix}");
-        let alternatives = search::complete_nbest(
-            &self.index,
-            SearchParams::default(),
-            &target,
-            ALTERNATIVES,
-            &mut self.session,
-        )?;
+        let mut search = Search::new(self.search, &target, ALTERNATIVES);
+        let mut rows = Stoppable {
+            session: &mut self.session,
+            stop,
+        };
+        search.run(&self.index, 1, &mut rows)?;
+        // The top completion's confidence only grows as the search goes on, so
+        // a top completion that is already shown-worthy and not typed past is
+        // the final answer; otherwise search on for alternatives and the
+        // refined confidence.
+        if !search.done()
+            && let Some((suffix, confidence)) = search.first()
+            && confidence >= self.show_threshold
+            && !self.shown.typed_past(query, suffix)
+        {
+            let suffix = suffix.to_owned();
+            return Ok(Some(Suggestion { suffix, confidence }));
+        }
+        search.run(&self.index, ALTERNATIVES, &mut rows)?;
+        let alternatives = search.finish(ALTERNATIVES);
         let Some((suffix, confidence)) = alternatives
             .into_iter()
-            .find(|(suffix, _)| !self.shown.words.contains(&Shown::key(prefix, suffix)))
+            .find(|(suffix, _)| !self.shown.typed_past(query, suffix))
         else {
             return Ok(None);
         };
-        if confidence >= TYPED_PAST {
-            self.shown.words.insert(Shown::key(prefix, &suffix));
-        }
         Ok((confidence >= self.show_threshold).then_some(Suggestion { suffix, confidence }))
     }
 }
 
 impl Predictor for SmolLm {
     fn complete(&mut self, query: &Query<'_>) -> Option<Suggestion> {
-        if let Ok(suggestion) = self.try_complete(query) {
-            suggestion
-        } else {
-            // A failed forward leaves no usable cache; start clean next time.
-            self.session.reset();
-            self.memory.dirty = true;
-            self.word = None;
-            None
+        self.complete_until(query, &never)
+    }
+
+    fn complete_until(&mut self, query: &Query<'_>, stop: &dyn Fn() -> bool) -> Option<Suggestion> {
+        match self.try_complete(query, stop) {
+            Ok(suggestion) => suggestion,
+            Err(error) if error.is::<Cancelled>() => None,
+            Err(_) => {
+                // A failed forward leaves no usable cache; start clean next time.
+                self.session.reset();
+                self.memory.dirty = true;
+                self.word = None;
+                None
+            }
         }
     }
 
@@ -378,8 +442,24 @@ impl Predictor for SmolLm {
         self.memory.remember(prompt);
     }
 
+    fn warm(&mut self, before: &str, stop: &dyn Fn() -> bool) {
+        match self.try_warm(before, stop) {
+            Ok(()) => {}
+            Err(error) if error.is::<Cancelled>() => {}
+            Err(_) => {
+                self.session.reset();
+                self.memory.dirty = true;
+                self.word = None;
+            }
+        }
+    }
+
+    fn painted(&mut self, query: &Query<'_>, suffix: &str) {
+        self.shown.paint(query, suffix);
+    }
+
     /// The pretrained LM learns only through the recent-prompt memory, and
-    /// typed-past exclusion already follows what was shown; accept/reject
+    /// typed-past exclusion already follows what was painted; accept/reject
     /// feedback added nothing in the research runs.
     fn feedback(&mut self, _query: &Query<'_>, _suggestion: &str, _accepted: bool) {}
 
@@ -490,27 +570,171 @@ mod tests {
     }
 
     #[test]
-    fn typed_past_resets_on_a_new_word() {
+    fn typed_past_follows_painted_words_only() {
+        let q = |before, prefix| Query { before, prefix };
         let mut shown = Shown::default();
-        shown.track("fix the ", "pa");
-        shown.words.insert(Shown::key("pa", "rser"));
-        shown.track("fix the ", "par");
+        shown.paint(&q("fix the ", "pa"), "rser");
         assert!(
-            shown.words.contains("parser"),
+            !shown.typed_past(&q("fix the ", "pa"), "rser"),
+            "still on screen at the painted prefix"
+        );
+        assert!(shown.typed_past(&q("fix the ", "par"), "ser"), "typed past");
+        assert!(
+            !shown.typed_past(&q("fix the ", "par"), "ent"),
+            "never painted"
+        );
+        shown.paint(&q("fix the ", "par"), "ent");
+        assert!(
+            shown.typed_past(&q("fix the ", "pare"), "nt")
+                && shown.typed_past(&q("fix the ", "pars"), "er"),
             "same word, longer prefix keeps exclusions"
         );
-        shown.track("fix the ", "pa");
         assert!(
-            shown.words.is_empty(),
-            "a shorter prefix is a new word (backspace or retype)"
+            !shown.typed_past(&q("fix the ", "pb"), "rser"),
+            "another prefix is another word"
         );
-        shown.words.insert(Shown::key("pa", "rser"));
-        shown.track("fix the parser ", "pa");
-        assert!(shown.words.is_empty(), "new before");
+        assert!(
+            !shown.typed_past(&q("fix the parser ", "par"), "ser"),
+            "new before"
+        );
+        shown.paint(&q("fix the ", "p\u{e9}"), "riod");
+        assert!(
+            !shown.typed_past(&q("fix the ", "pare"), "nt"),
+            "a paint for a new word clears the old one"
+        );
     }
 
     fn tiny_tokenizer() -> Tokenizer {
         tokenizer::tests::tiny()
+    }
+
+    /// The engine over the tiny tokenizer and a random decoder, showing every
+    /// completion.
+    fn tiny_engine() -> SmolLm {
+        let tokenizer = tiny_tokenizer();
+        let vocab = 262;
+        let mut llama = config::tests::tiny_config(vocab);
+        llama.max_position_embeddings = 1024;
+        let decoder =
+            CpuLlama::load(config::tests::random_weights(&llama, 5), Some(2)).expect("decoder");
+        let index = TokenIndex::new(tokenizer.token_bytes(), vocab, |id| {
+            tokenizer.token_text(id).is_some()
+        });
+        let mut memory = Memory::default();
+        memory.remember("please deploy the parser before the release goes out");
+        SmolLm {
+            tokenizer,
+            index,
+            session: Session::new(Box::new(decoder)),
+            bos: 0,
+            memory,
+            shown: Shown::default(),
+            word: None,
+            show_threshold: f32::NEG_INFINITY,
+            search: SearchParams::default(),
+            state_dir: std::env::temp_dir(),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_completion_returns_nothing_and_is_not_a_failure() {
+        use std::cell::Cell;
+        let query = Query {
+            before: "we should ",
+            prefix: "de",
+        };
+        let expected = tiny_engine().complete(&query);
+        let mut engine = tiny_engine();
+        let checks = Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        };
+        assert_eq!(engine.complete_until(&query, &stop), None);
+        let scored = engine.session.stats.tokens;
+        assert!(scored > 0, "some prefill happened before the cancel");
+        assert!(!engine.memory.dirty, "the head was not dropped");
+        assert_eq!(engine.complete(&query), expected);
+        assert!(
+            engine.session.stats.tokens < tiny_engine_tokens(&query) + scored,
+            "the pieces scored before the cancel are reused"
+        );
+        assert_eq!(engine.complete_until(&query, &|| true), None);
+    }
+
+    #[test]
+    fn warming_moves_head_and_context_work_out_of_the_completion() {
+        let query = Query {
+            before: "we should deploy the ",
+            prefix: "pa",
+        };
+        let mut cold = tiny_engine();
+        let expected = cold.complete(&query);
+        let mut warm = tiny_engine();
+        warm.warm("", &never);
+        assert!(warm.session.stats.head_tokens > 0, "head scored by warm");
+        warm.warm(query.before, &never);
+        let before = warm.session.stats;
+        assert_eq!(warm.complete(&query), expected);
+        let after = warm.session.stats;
+        assert_eq!(after.head_tokens, before.head_tokens, "no head work left");
+        assert!(
+            after.tokens - before.tokens < cold.session.stats.tokens / 2,
+            "{} vs {} tokens",
+            after.tokens - before.tokens,
+            cold.session.stats.tokens
+        );
+        let mut stopped = tiny_engine();
+        stopped.warm("", &|| true);
+        assert_eq!(stopped.session.stats.tokens, 0);
+        assert_eq!(stopped.complete(&query), expected);
+    }
+
+    #[test]
+    fn sibling_batching_gives_the_same_completions() {
+        let mut plain = tiny_engine();
+        let mut batched = tiny_engine();
+        batched.search.sibling_batch = true;
+        for prefix in ["de", "dep", "pa", "th"] {
+            let query = Query {
+                before: "we should ",
+                prefix,
+            };
+            let (a, b) = (plain.complete(&query), batched.complete(&query));
+            assert_eq!(a.map(|s| s.suffix), b.map(|s| s.suffix), "{prefix}");
+        }
+    }
+
+    fn tiny_engine_tokens(query: &Query<'_>) -> u64 {
+        let mut engine = tiny_engine();
+        engine.complete(query);
+        engine.session.stats.tokens
+    }
+
+    #[test]
+    fn completing_does_not_count_as_shown() {
+        let mut engine = tiny_engine();
+        let at = |prefix| Query {
+            before: "we should ",
+            prefix,
+        };
+        let first = engine.complete(&at("de")).expect("a completion");
+        let word = format!("de{}", first.suffix);
+        let Some(rest) = word.strip_prefix("dep").filter(|rest| !rest.is_empty()) else {
+            return;
+        };
+        let longer = engine.complete(&at("dep"));
+        assert_eq!(
+            longer.as_ref().map(|s| s.suffix.as_str()),
+            Some(rest),
+            "computed but never painted: still offered"
+        );
+        engine.painted(&at("de"), &first.suffix);
+        assert_ne!(
+            engine.complete(&at("dep")).map(|s| s.suffix),
+            Some(rest.to_owned()),
+            "painted and typed past: not offered again"
+        );
     }
 
     #[test]
