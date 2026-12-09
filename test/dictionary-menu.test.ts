@@ -22,7 +22,7 @@ import {
   initTheme,
   theme,
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
-import ghostAutocomplete from "../src/pi-autocomplete.ts";
+import ghostAutocomplete from "../src/pi-next-word.ts";
 import { PersonalDictionaryStore } from "../src/dictionary/store.ts";
 
 test("the Pi command ranks, searches and confirms deletion while Ghost is off", async (t) => {
@@ -71,7 +71,7 @@ test("the Pi command ranks, searches and confirms deletion while Ghost is off", 
   const tui = new TuiMainScreen(terminal);
   tui.requestRender = () => {};
   const keys = new KeybindingsManager();
-  const screen = (lines: string[]) =>
+  const screen = (lines: readonly string[]) =>
     lines.map(stripTerminalSequences).join("\n");
   let shown = 0;
   let confirmations = 0;

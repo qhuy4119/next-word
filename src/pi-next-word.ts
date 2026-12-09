@@ -77,9 +77,9 @@ export default function ghostAutocomplete(
   },
 ): void {
   // Pi resolves host peers without checking their declared version range.
-  if (!/^1\.[3-7]\.\d+(?:\+[\w.-]+)?$/.test(VERSION)) {
+  if (!/^1\.[3-8]\.\d+(?:\+[\w.-]+)?$/.test(VERSION)) {
     throw new Error(
-      `pi-autocomplete supports Pi 1.3 through 1.7 (found ${VERSION}). Install a supported Pi version or update pi-autocomplete.`,
+      `next-word supports Pi 1.3 through 1.8 (found ${VERSION}). Install a supported Pi version or update next-word.`,
     );
   }
   let enabled = true;

@@ -93,7 +93,7 @@ NEXT_WORD_MODEL_DIR=/path/to/smollm2 claude --plugin-dir ./claude-code-mod
 
 Tier 1 works without the sidecar or the model. `/next-word status` shows what is running.
 
-**Pi**: load the extension from this checkout (`pi --extension ./src/pi-autocomplete.ts`) with
+**Pi**: load the extension from this checkout (`pi --extension ./src/pi-next-word.ts`) with
 `PI_GHOST_NATIVE_PATH=<absolute path to artifacts/ghost-native.node>` so it uses the addon you
 built. `node scripts/install-local.mjs` installs packed release tarballs into Pi instead; packing
 is described in [`docs/releasing.md`](docs/releasing.md).
