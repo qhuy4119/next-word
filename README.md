@@ -124,6 +124,17 @@ and set `PI_GHOST_NATIVE_PATH` to the absolute path of the copied `ghost-native.
 environment Pi starts from. Remove `pi-autocomplete` first if it is installed: both replace the
 editor's ghost text. next-word imports its personal dictionary on first start.
 
+### Upgrading model-lock recovery
+
+Close **all Pi processes sharing the model cache** before starting the upgraded extension.
+Do not run older and newer copies together during this upgrade: older copies use an ownerless
+recovery file and cannot coordinate safely with the new recovery directory.
+
+Abandoned recovery directories are now reclaimed when their owner process is gone. Leftover
+recovery files from older versions are reclaimed after a two-minute grace period. Once all Pi
+processes have restarted, use `/autocomplete retry` if model initialization previously failed;
+there is no need to delete the downloaded model.
+
 ## Privacy
 
 - Everything runs locally. Prompt text is never sent anywhere; the only network access is the Pi
