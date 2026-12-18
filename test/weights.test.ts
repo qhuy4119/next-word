@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, writeFile, readdir, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  writeFile,
+  readdir,
+  rm,
+  utimes,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -148,62 +156,111 @@ test("interrupted streaming and equal-size wrong digest leave no usable model", 
     await rm(root, { recursive: true, force: true });
   }
 });
-test("independent processes recover a dead owner lock and install only once", async () => {
-  const root = await mkdtemp(join(tmpdir(), "ghost-processes-"));
-  const bytes = Buffer.from("cross process");
-  let requests = 0;
-  const server = createServer((_req, res) => {
-    requests++;
-    setTimeout(() => res.end(bytes), 50);
+for (const recovery of ["absent", "legacy", "dead-owner"] as const) {
+  test(`independent processes recover a dead owner lock (${recovery} recovery guard) and install only once`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "ghost-processes-"));
+    const bytes = Buffer.from("cross process");
+    let requests = 0;
+    const server = createServer((_req, res) => {
+      requests++;
+      setTimeout(() => res.end(bytes), 50);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const asset = {
+      name: "model",
+      url: `http://127.0.0.1:${address.port}/`,
+      bytes: bytes.length,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    };
+    try {
+      const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+      await new Promise<void>((r) => dead.once("exit", () => r()));
+      await writeFile(
+        join(root, "shared.lock"),
+        JSON.stringify({ pid: dead.pid }),
+      );
+      const recoveryPath = join(root, "shared.lock.recovery");
+      if (recovery === "legacy") {
+        await writeFile(recoveryPath, "");
+        await utimes(recoveryPath, new Date(0), new Date(0));
+      } else if (recovery === "dead-owner") {
+        await mkdir(recoveryPath);
+        await writeFile(join(recoveryPath, `${dead.pid}-abandoned`), "");
+      }
+      await Promise.all(
+        Array.from(
+          { length: 12 },
+          () =>
+            new Promise<void>((resolve, reject) => {
+              const child = spawn(
+                process.execPath,
+                [
+                  "--experimental-strip-types",
+                  fileURLToPath(
+                    new URL("./fixtures/weights-child.mjs", import.meta.url),
+                  ),
+                  root,
+                  "shared",
+                  JSON.stringify([asset]),
+                ],
+                { stdio: ["ignore", "ignore", "pipe"] },
+              );
+              let error = "";
+              child.stderr.on("data", (d) => (error += d));
+              child.once("error", reject);
+              child.once("exit", (code) =>
+                code === 0 ? resolve() : reject(new Error(error)),
+              );
+            }),
+        ),
+      );
+      assert.equal(requests, 1);
+      assert.deepEqual(await readFile(join(root, "shared/model")), bytes);
+      assert.deepEqual(await readdir(root), ["shared"]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+      await rm(root, { recursive: true, force: true });
+    }
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  const asset = {
-    name: "model",
-    url: `http://127.0.0.1:${address.port}/`,
-    bytes: bytes.length,
-    sha256: createHash("sha256").update(bytes).digest("hex"),
-  };
+}
+test("live recovery owners and recent legacy guards are not stolen", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ghost-live-recovery-"));
   try {
     const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
     await new Promise<void>((r) => dead.once("exit", () => r()));
-    await writeFile(
-      join(root, "shared.lock"),
-      JSON.stringify({ pid: dead.pid }),
-    );
-    await Promise.all(
-      Array.from(
-        { length: 12 },
-        () =>
-          new Promise<void>((resolve, reject) => {
-            const child = spawn(
-              process.execPath,
-              [
-                "--experimental-strip-types",
-                fileURLToPath(
-                  new URL("./fixtures/weights-child.mjs", import.meta.url),
-                ),
-                root,
-                "shared",
-                JSON.stringify([asset]),
-              ],
-              { stdio: ["ignore", "ignore", "pipe"] },
-            );
-            let error = "";
-            child.stderr.on("data", (d) => (error += d));
-            child.once("error", reject);
-            child.once("exit", (code) =>
-              code === 0 ? resolve() : reject(new Error(error)),
-            );
-          }),
-      ),
-    );
-    assert.equal(requests, 1);
-    assert.deepEqual(await readFile(join(root, "shared/model")), bytes);
+    for (const legacy of [false, true]) {
+      const id = legacy ? "legacy" : "live";
+      const recovery = join(root, id + ".lock.recovery");
+      const owner = `${process.pid}-live-owner`;
+      await writeFile(
+        join(root, id + ".lock"),
+        JSON.stringify({ pid: dead.pid }),
+      );
+      if (legacy) await writeFile(recovery, "");
+      else {
+        await mkdir(recovery);
+        await writeFile(join(recovery, owner), "");
+      }
+      await assert.rejects(
+        prepareWeights(
+          { cacheRoot: root, signal: AbortSignal.timeout(300) },
+          id,
+          [],
+        ),
+        (error: unknown) =>
+          error instanceof Error && /AbortError|TimeoutError/.test(error.name),
+      );
+      if (legacy) assert.equal(await readFile(recovery, "utf8"), "");
+      else assert.deepEqual(await readdir(recovery), [owner]);
+      assert.deepEqual(
+        JSON.parse(await readFile(join(root, id + ".lock"), "utf8")),
+        { pid: dead.pid },
+      );
+    }
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
     await rm(root, { recursive: true, force: true });
   }
 });

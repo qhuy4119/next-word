@@ -6,8 +6,11 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   rename,
   rm,
+  rmdir,
+  unlink,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -34,6 +37,90 @@ async function valid(path: string, asset: ModelAsset): Promise<boolean> {
 function code(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException)?.code;
 }
+function deadOwner(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return code(error) === "ESRCH";
+  }
+}
+async function removeRecovery(path: string, owner?: string): Promise<void> {
+  if (owner) await rm(join(path, owner), { force: true });
+  try {
+    // Never remove a successor's owner marker or its nonempty directory.
+    await rmdir(path);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(code(error) ?? ""))
+      throw error;
+  }
+}
+async function tryRecovery(
+  path: string,
+): Promise<(() => Promise<void>) | undefined> {
+  const owner = `${process.pid}-${randomUUID()}`;
+  const staging = path + "." + owner;
+  await mkdir(staging, { mode: 0o700 });
+  try {
+    await writeFile(join(staging, owner), "", { mode: 0o600 });
+    let legacy = false;
+    try {
+      legacy = (await stat(path)).isFile();
+    } catch (error) {
+      if (code(error) !== "ENOENT") throw error;
+    }
+    // Windows can replace a regular file with a directory during rename.
+    if (!legacy) {
+      try {
+        // Publish a nonempty directory atomically; an existing owner's directory
+        // cannot be replaced, even by a waiter inspecting an older dead owner.
+        await rename(staging, path);
+        return () => removeRecovery(path, owner);
+      } catch (error) {
+        if (
+          !["EEXIST", "ENOTEMPTY", "EPERM", "ENOTDIR", "EISDIR"].includes(
+            code(error) ?? "",
+          )
+        )
+          throw error;
+      }
+    }
+    try {
+      const info = await stat(path);
+      if (info.isFile()) {
+        // Legacy guards have no owner metadata; allow the same grace as malformed main locks.
+        if (Date.now() - info.mtimeMs > 120_000) {
+          try {
+            await unlink(path);
+          } catch (error) {
+            if (!["ENOENT", "EISDIR", "EPERM"].includes(code(error) ?? ""))
+              throw error;
+          }
+        }
+      } else if (info.isDirectory()) {
+        const entries = await readdir(path);
+        const pid =
+          entries.length === 1
+            ? /^([1-9]\d*)-/.exec(entries[0])?.[1]
+            : undefined;
+        if (pid && Number.isSafeInteger(Number(pid)) && deadOwner(Number(pid)))
+          await removeRecovery(path, entries[0]);
+        else if (entries.length === 0 && Date.now() - info.mtimeMs > 120_000)
+          await removeRecovery(path);
+      }
+    } catch (error) {
+      // Windows reports delete-pending directories as EPERM during contention.
+      if (
+        !["ENOENT", "ENOTDIR"].includes(code(error) ?? "") &&
+        !(process.platform === "win32" && code(error) === "EPERM")
+      )
+        throw error;
+    }
+    return undefined;
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
 async function acquire(
   path: string,
   signal?: AbortSignal,
@@ -52,16 +139,17 @@ async function acquire(
         await rm(path, { force: true });
       };
     } catch (error) {
+      if (process.platform === "win32" && code(error) === "EPERM") {
+        // A released lock can remain delete-pending while another waiter has it open.
+        if (Date.now() >= deadline) throw error;
+        await delay(50, undefined, { signal });
+        continue;
+      }
       if (code(error) !== "EEXIST") throw error;
     }
     // Serialize stale-owner inspection and removal. Otherwise two waiters can
     // inspect the same dead owner and the second can rename a new live lock.
-    let recovery: Awaited<ReturnType<typeof open>> | undefined;
-    try {
-      recovery = await open(path + ".recovery", "wx", 0o600);
-    } catch (error) {
-      if (code(error) !== "EEXIST") throw error;
-    }
+    const recovery = await tryRecovery(path + ".recovery");
     try {
       if (!recovery) {
         if (Date.now() >= deadline)
@@ -76,11 +164,7 @@ async function acquire(
           pid: number;
         };
         if (Number.isSafeInteger(owner.pid) && owner.pid > 0) {
-          try {
-            process.kill(owner.pid, 0);
-          } catch (e) {
-            stale = code(e) === "ESRCH";
-          }
+          stale = deadOwner(owner.pid);
         }
       } catch {
         stale = Date.now() - info.mtimeMs > 120_000;
@@ -95,10 +179,7 @@ async function acquire(
     } catch (e) {
       if (code(e) !== "ENOENT") throw e;
     } finally {
-      if (recovery) {
-        await recovery.close();
-        await rm(path + ".recovery", { force: true });
-      }
+      if (recovery) await recovery();
     }
     if (Date.now() >= deadline) throw new Error("Model install lock timed out");
     await delay(50, undefined, { signal });
