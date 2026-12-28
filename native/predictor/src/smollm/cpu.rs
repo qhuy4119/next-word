@@ -24,25 +24,43 @@ use super::{
     config::{Decoder, KvRow, LlamaConfig, LlamaWeights, Proj},
     gguf::{Q8_BLOCK as BLOCK, Q8Blocks},
     kernels::{self, dot_f32, dot4},
+    weight_cache::{self, Buffer, Reader, Writer},
 };
 
 /// Row-major matrix of 8-bit blocks with one f32 scale per block.
 struct Q8 {
     rows: usize,
     cols: usize,
-    quants: Vec<[i8; BLOCK]>,
-    scales: Vec<f32>,
+    quants: Buffer<[i8; BLOCK]>,
+    scales: Buffer<f32>,
 }
 
 impl Q8 {
     fn new(matrix: &Q8Blocks) -> Self {
-        let (scales, quants) = matrix.blocks().unzip();
+        let (scales, quants): (Vec<_>, Vec<_>) = matrix.blocks().unzip();
         Self {
             rows: matrix.rows,
             cols: matrix.cols,
-            quants,
-            scales,
+            quants: quants.into(),
+            scales: scales.into(),
         }
+    }
+
+    fn write(&self, out: &mut Writer) -> anyhow::Result<()> {
+        out.write(&self.quants)?;
+        out.write(&self.scales)
+    }
+
+    fn mapped(input: &mut Reader, rows: usize, cols: usize) -> anyhow::Result<Self> {
+        let blocks = rows
+            .checked_mul(cols / BLOCK)
+            .ok_or_else(|| anyhow::anyhow!("cache matrix overflow"))?;
+        Ok(Self {
+            rows,
+            cols,
+            quants: input.read(blocks)?,
+            scales: input.read(blocks)?,
+        })
     }
 
     const fn blocks_per_row(&self) -> usize {
@@ -209,11 +227,11 @@ impl<'a> Shared<'a> {
 }
 
 struct Layer {
-    attn_norm: Vec<f32>,
+    attn_norm: Buffer<f32>,
     /// `[q; k; v]` fused.
     qkv: Q8,
     out: Q8,
-    mlp_norm: Vec<f32>,
+    mlp_norm: Buffer<f32>,
     gate: Q8,
     up: Q8,
     down: Q8,
@@ -225,9 +243,9 @@ struct Weights {
     /// Token embedding, also the tied LM head.
     embed: Q8,
     layers: Vec<Layer>,
-    norm: Vec<f32>,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    norm: Buffer<f32>,
+    cos: Buffer<f32>,
+    sin: Buffer<f32>,
 }
 
 /// `SmolLM2` on the CPU.
@@ -308,28 +326,47 @@ impl CpuLlama {
     /// Fails for missing, mistyped, or mis-shaped tensors and when no worker
     /// thread can be spawned.
     pub fn load(
-        mut weights: LlamaWeights<impl Read + Seek>,
+        weights: LlamaWeights<impl Read + Seek>,
         threads: Option<usize>,
     ) -> anyhow::Result<Self> {
-        let config = weights.config().clone();
-        let c = &config;
-        let embed = Q8::new(&weights.embedding()?);
-        let mut layers = Vec::with_capacity(c.num_hidden_layers);
-        for i in 0..c.num_hidden_layers {
-            let (attn_norm, mlp_norm) = weights.norms(i)?;
-            let mut project = |parts: &[Proj]| weights.stacked(i, parts).map(|m| Q8::new(&m));
-            layers.push(Layer {
-                attn_norm,
-                qkv: project(&[Proj::Q, Proj::K, Proj::V])?,
-                out: project(&[Proj::Out])?,
-                mlp_norm,
-                gate: project(&[Proj::Gate])?,
-                up: project(&[Proj::Up])?,
-                down: project(&[Proj::Down])?,
-            });
+        if let Some(cache) = weights.cache.clone() {
+            return Self::load_cached(weights, threads, &cache.path, cache.key);
         }
-        let norm = weights.output_norm()?;
-        let (cos, sin) = c.rope_tables();
+        Self::with_weights(Weights::load(weights)?, threads)
+    }
+
+    fn load_cached(
+        mut weights: LlamaWeights<impl Read + Seek>,
+        threads: Option<usize>,
+        path: &std::path::Path,
+        key: [u8; 32],
+    ) -> anyhow::Result<Self> {
+        let config = weights.config().clone();
+        if let Ok(mapped) = Weights::mapped(config.clone(), path, &key) {
+            return Self::with_weights(mapped, threads);
+        }
+        if !path.try_exists().unwrap_or(true) {
+            // Transform one tensor at a time into staging. Building a full
+            // owned model first leaves large freed arenas resident on glibc.
+            // On failure the seekable source remains usable by the old loader.
+            let published =
+                weight_cache::publish(path, &key, |out| Weights::write_from(&mut weights, out));
+            if published.is_ok()
+                && let Ok(mapped) = Weights::mapped(config.clone(), path, &key)
+            {
+                return Self::with_weights(mapped, threads);
+            }
+        } else if let Ok(mapped) = Weights::mapped(config, path, &key) {
+            // Another process may publish between the first open and the
+            // existence check. Always try to use that winner before fallback.
+            return Self::with_weights(mapped, threads);
+        }
+        // Invalid existing files are never repaired/replaced. Permissions,
+        // disk full, mapping and publication errors retain the owned loader.
+        Self::with_weights(Weights::load(weights)?, threads)
+    }
+
+    fn with_weights(weights: Weights, threads: Option<usize>) -> anyhow::Result<Self> {
         // Batch-1 mat-vecs saturate memory bandwidth well before all cores,
         // and every barrier waits for the slowest worker (efficiency cores).
         let threads = threads.unwrap_or_else(|| {
@@ -341,16 +378,9 @@ impl CpuLlama {
             .num_threads(threads)
             .thread_name(|i| format!("pi-smollm-{i}"))
             .build()?;
-        let count = c.num_hidden_layers;
+        let count = weights.config.num_hidden_layers;
         Ok(Self {
-            weights: Weights {
-                config,
-                embed,
-                layers,
-                norm,
-                cos,
-                sin,
-            },
+            weights,
             pool,
             threads,
             keys: vec![Vec::new(); count],
@@ -422,6 +452,117 @@ impl CpuLlama {
 }
 
 impl Weights {
+    fn load(mut weights: LlamaWeights<impl Read + Seek>) -> anyhow::Result<Self> {
+        let config = weights.config().clone();
+        let c = &config;
+        let embed = Q8::new(&weights.embedding()?);
+        let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        for i in 0..c.num_hidden_layers {
+            let (attn_norm, mlp_norm) = weights.norms(i)?;
+            let mut project = |parts: &[Proj]| weights.stacked(i, parts).map(|m| Q8::new(&m));
+            layers.push(Layer {
+                attn_norm: attn_norm.into(),
+                qkv: project(&[Proj::Q, Proj::K, Proj::V])?,
+                out: project(&[Proj::Out])?,
+                mlp_norm: mlp_norm.into(),
+                gate: project(&[Proj::Gate])?,
+                up: project(&[Proj::Up])?,
+                down: project(&[Proj::Down])?,
+            });
+        }
+        let norm = weights.output_norm()?;
+        let (cos, sin) = c.rope_tables();
+        Ok(Self {
+            config,
+            embed,
+            layers,
+            norm: norm.into(),
+            cos: cos.into(),
+            sin: sin.into(),
+        })
+    }
+
+    fn write_from(
+        weights: &mut LlamaWeights<impl Read + Seek>,
+        out: &mut Writer,
+    ) -> anyhow::Result<()> {
+        let c = weights.config().clone();
+        Q8::new(&weights.embedding()?).write(out)?;
+        for i in 0..c.num_hidden_layers {
+            let (attn_norm, mlp_norm) = weights.norms(i)?;
+            out.write(&attn_norm)?;
+            Q8::new(&weights.stacked(i, &[Proj::Q, Proj::K, Proj::V])?).write(out)?;
+            Q8::new(&weights.stacked(i, &[Proj::Out])?).write(out)?;
+            out.write(&mlp_norm)?;
+            for part in [Proj::Gate, Proj::Up, Proj::Down] {
+                Q8::new(&weights.stacked(i, &[part])?).write(out)?;
+            }
+        }
+        out.write(&weights.output_norm()?)?;
+        let (cos, sin) = c.rope_tables();
+        out.write(&cos)?;
+        out.write(&sin)
+    }
+
+    /// Derive every tensor extent from the validated config, never from cache
+    /// offsets/counts. Checked arithmetic rejects oversized cache shapes.
+    fn payload_size(c: &LlamaConfig) -> Option<usize> {
+        let (h, i) = (c.hidden_size, c.intermediate_size);
+        let kv = c.num_key_value_heads.checked_mul(c.head_dim())?;
+        let matrix =
+            |rows: usize, cols: usize| rows.checked_mul(cols / BLOCK)?.checked_mul(BLOCK + 4);
+        let sum = |sizes: &[usize]| sizes.iter().try_fold(0usize, |a, b| a.checked_add(*b));
+        let layer = sum(&[
+            h.checked_mul(8)?,
+            matrix(h.checked_add(kv.checked_mul(2)?)?, h)?,
+            matrix(h, h)?,
+            matrix(i, h)?.checked_mul(2)?,
+            matrix(h, i)?,
+        ])?;
+        sum(&[
+            matrix(c.vocab_size, h)?,
+            c.num_hidden_layers.checked_mul(layer)?,
+            h.checked_mul(4)?,
+            c.max_position_embeddings
+                .checked_mul(c.head_dim() / 2)?
+                .checked_mul(8)?,
+        ])
+    }
+
+    fn mapped(config: LlamaConfig, path: &std::path::Path, key: &[u8; 32]) -> anyhow::Result<Self> {
+        let c = &config;
+        let bytes = Self::payload_size(c).ok_or_else(|| anyhow::anyhow!("cache shape overflow"))?;
+        let mut input = Reader::open(path, key, bytes)?;
+        let (h, i) = (c.hidden_size, c.intermediate_size);
+        let kv = c.num_key_value_heads * c.head_dim();
+        let embed = Q8::mapped(&mut input, c.vocab_size, h)?;
+        let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        for _ in 0..c.num_hidden_layers {
+            layers.push(Layer {
+                attn_norm: input.read(h)?,
+                qkv: Q8::mapped(&mut input, h + 2 * kv, h)?,
+                out: Q8::mapped(&mut input, h, h)?,
+                mlp_norm: input.read(h)?,
+                gate: Q8::mapped(&mut input, i, h)?,
+                up: Q8::mapped(&mut input, i, h)?,
+                down: Q8::mapped(&mut input, h, i)?,
+            });
+        }
+        let norm = input.read(h)?;
+        let rope = c.max_position_embeddings * (c.head_dim() / 2);
+        let cos = input.read(rope)?;
+        let sin = input.read(rope)?;
+        input.finish()?;
+        Ok(Self {
+            config,
+            embed,
+            layers,
+            norm,
+            cos,
+            sin,
+        })
+    }
+
     /// One worker's part of a forward pass.
     #[allow(
         clippy::many_single_char_names,
@@ -804,5 +945,329 @@ pub(super) mod tests {
         model.forward(&vec![1; limit - 1], limit - 2).expect("fits");
         assert!(model.forward(&[1, 2], 1).is_err());
         assert_eq!(model.len, 0);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{
+        super::config::tests::{random_weights, tiny_config},
+        *,
+    };
+
+    // Contract: cached decoders return identical log probabilities and own their KV state.
+    // Regression: omitting a projection/reorder or sharing mutable state breaks equality.
+    // Uniqueness: existing decoder tests never reopen a file-backed transformed layout.
+    // Seam: load_cached is the same cache path used by production open, not a test-only hook.
+    #[test]
+    fn mapped_weights_match_owned_and_keep_sessions_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.bin");
+        let config = tiny_config(40);
+        let mut owned = CpuLlama::load(random_weights(&config, 9), Some(1)).unwrap();
+        let mut first =
+            CpuLlama::load_cached(random_weights(&config, 9), Some(1), &path, [7; 32]).unwrap();
+        let mut second =
+            CpuLlama::load_cached(random_weights(&config, 9), Some(1), &path, [7; 32]).unwrap();
+        assert!(first.weights.embed.quants.is_mapped());
+        assert!(second.weights.embed.scales.is_mapped());
+        let expected = owned.forward(&[1, 7, 3, 9], 0).unwrap();
+        assert_eq!(first.forward(&[1, 7, 3, 9], 0).unwrap(), expected);
+        second.forward(&[4, 2], 0).unwrap();
+        first.truncate(2);
+        owned.truncate(2);
+        assert_eq!(
+            first.forward(&[11], 0).unwrap(),
+            owned.forward(&[11], 0).unwrap()
+        );
+        second.truncate(0);
+        assert_eq!(second.forward(&[1, 7, 3, 9], 0).unwrap(), expected);
+        drop((first, second));
+        dir.close().unwrap();
+    }
+
+    #[test]
+    fn invalid_caches_fall_back_without_rewriting_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tiny_config(40);
+        let path = dir.path().join("weights.bin");
+        let key = [7; 32];
+        drop(CpuLlama::load_cached(random_weights(&config, 9), Some(1), &path, key).unwrap());
+        let valid = std::fs::read(&path).unwrap();
+        let expected = CpuLlama::load(random_weights(&config, 9), Some(1))
+            .unwrap()
+            .forward(&[1, 7, 3], 0)
+            .unwrap();
+        // Magic/version, source identity, checksum, total size, quant bytes,
+        // truncated payload and trailing bytes must all be rejected.
+        for corruption in 0..7 {
+            let mut bytes = valid.clone();
+            match corruption {
+                0 => bytes[0] ^= 1,
+                1 => bytes[8] ^= 1,
+                2 => bytes[40] ^= 1,
+                3 => bytes[72] ^= 1,
+                4 => bytes[80] ^= 127,
+                5 => {
+                    bytes.pop();
+                }
+                _ => bytes.push(0),
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            let mut model =
+                CpuLlama::load_cached(random_weights(&config, 9), Some(1), &path, key).unwrap();
+            assert!(
+                !model.weights.embed.quants.is_mapped(),
+                "corruption {corruption}"
+            );
+            assert_eq!(model.forward(&[1, 7, 3], 0).unwrap(), expected);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "never replace an existing cache"
+            );
+        }
+        // Valid old model/config cache with the wrong identity is also stale.
+        std::fs::write(&path, valid).unwrap();
+        let model =
+            CpuLlama::load_cached(random_weights(&config, 10), Some(1), &path, [8; 32]).unwrap();
+        assert!(!model.weights.embed.quants.is_mapped());
+    }
+
+    #[test]
+    fn unwritable_cache_location_keeps_owned_loader_available() {
+        let dir = tempfile::tempdir().unwrap();
+        // An ordinary file cannot be a directory on any supported OS, even
+        // when the tests run as root. Exercise the actual filesystem error.
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"leave this file alone").unwrap();
+        let config = tiny_config(40);
+        let mut model = CpuLlama::load_cached(
+            random_weights(&config, 9),
+            Some(1),
+            &blocked.join("weights.bin"),
+            [7; 32],
+        )
+        .unwrap();
+        assert!(!model.weights.embed.quants.is_mapped());
+        assert_eq!(
+            model.forward(&[1, 7, 3], 0).unwrap(),
+            CpuLlama::load(random_weights(&config, 9), Some(1))
+                .unwrap()
+                .forward(&[1, 7, 3], 0)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"leave this file alone");
+    }
+
+    #[test]
+    fn cache_process_child() {
+        let Some(path) = std::env::var_os("NEXT_WORD_CACHE_TEST_PATH") else {
+            return;
+        };
+        let config = tiny_config(40);
+        let mut model = CpuLlama::load_cached(
+            random_weights(&config, 9),
+            Some(1),
+            std::path::Path::new(&path),
+            [7; 32],
+        )
+        .unwrap();
+        assert!(model.weights.embed.quants.is_mapped());
+        assert_eq!(
+            model.forward(&[1, 7, 3], 0).unwrap(),
+            CpuLlama::load(random_weights(&config, 9), Some(1))
+                .unwrap()
+                .forward(&[1, 7, 3], 0)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn concurrent_processes_publish_one_complete_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.bin");
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "smollm::cpu::cache_tests::cache_process_child",
+                        "--nocapture",
+                    ])
+                    .env("NEXT_WORD_CACHE_TEST_PATH", &path)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "losing publishers clean temporary files"
+        );
+        let config = tiny_config(40);
+        assert!(Weights::mapped(config, &path, &[7; 32]).is_ok());
+    }
+
+    #[test]
+    fn file_loader_selects_shared_cache_and_invalidates_changed_source_or_config() {
+        use super::super::config::tests::random_gguf;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let config = tiny_config(40);
+        std::fs::write(&path, random_gguf(&config, 9)).unwrap();
+        let first = LlamaWeights::open(&path, config.clone()).unwrap();
+        let original = first.cache.clone().unwrap();
+        let mut engine = CpuLlama::load(first, Some(1)).unwrap();
+        assert!(engine.weights.embed.quants.is_mapped());
+        assert_eq!(
+            engine.forward(&[1, 7, 3], 0).unwrap(),
+            CpuLlama::load(random_weights(&config, 9), Some(1))
+                .unwrap()
+                .forward(&[1, 7, 3], 0)
+                .unwrap()
+        );
+        // Keep the original mapping live while new model/config versions load.
+        std::fs::write(&path, random_gguf(&config, 10)).unwrap();
+        let next = LlamaWeights::open(&path, config.clone()).unwrap();
+        assert_ne!(next.cache.as_ref().unwrap().key, original.key);
+        assert_ne!(next.cache.as_ref().unwrap().path, original.path);
+        let mut changed = CpuLlama::load(next, Some(1)).unwrap();
+        assert!(changed.weights.embed.quants.is_mapped());
+        assert_eq!(
+            changed.forward(&[1, 7, 3], 0).unwrap(),
+            CpuLlama::load(random_weights(&config, 10), Some(1))
+                .unwrap()
+                .forward(&[1, 7, 3], 0)
+                .unwrap()
+        );
+        let mut other = config.clone();
+        other.rope_theta = 20_000.0;
+        let next = LlamaWeights::open(&path, other).unwrap();
+        let current = LlamaWeights::open(&path, config).unwrap();
+        assert_ne!(next.cache.unwrap().key, current.cache.unwrap().key);
+        assert!(
+            original.path.exists(),
+            "old mappings are never replaced/deleted"
+        );
+    }
+    #[test]
+    fn publisher_that_loses_during_transform_maps_the_winner() {
+        use super::super::{config::tests::random_gguf, gguf::Gguf};
+        use std::{
+            io::{Cursor, SeekFrom},
+            sync::{Arc, atomic::AtomicBool, mpsc},
+        };
+        struct PausedRead {
+            source: Cursor<Vec<u8>>,
+            armed: Arc<AtomicBool>,
+            ready: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl Read for PausedRead {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    self.ready.send(()).unwrap();
+                    self.resume.recv().unwrap();
+                }
+                self.source.read(bytes)
+            }
+        }
+        impl Seek for PausedRead {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.source.seek(position)
+            }
+        }
+        let config = tiny_config(40);
+        let armed = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let reader = PausedRead {
+            source: Cursor::new(random_gguf(&config, 9)),
+            armed: armed.clone(),
+            ready: ready_tx,
+            resume: resume_rx,
+        };
+        let weights = LlamaWeights::new(Gguf::new(reader).unwrap(), config.clone()).unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.bin");
+        let losing_path = path.clone();
+        let losing = std::thread::spawn(move || {
+            CpuLlama::load_cached(weights, Some(1), &losing_path, [7; 32]).unwrap()
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let winner =
+            CpuLlama::load_cached(random_weights(&config, 9), Some(1), &path, [7; 32]).unwrap();
+        assert!(winner.weights.embed.quants.is_mapped());
+        resume_tx.send(()).unwrap();
+        let loser = losing.join().unwrap();
+        assert!(
+            loser.weights.embed.quants.is_mapped(),
+            "loser reuses the complete published winner instead of staying owned"
+        );
+    }
+    #[test]
+    fn interrupted_stream_cleans_staging_and_retries_the_owned_loader() {
+        use super::super::{config::tests::random_gguf, gguf::Gguf};
+        use std::{
+            io::{Cursor, SeekFrom},
+            sync::{Arc, atomic::AtomicBool},
+        };
+        struct InterruptedRead {
+            source: Cursor<Vec<u8>>,
+            fail: Arc<AtomicBool>,
+        }
+        impl Read for InterruptedRead {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("interrupted source read"));
+                }
+                self.source.read(bytes)
+            }
+        }
+        impl Seek for InterruptedRead {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.source.seek(position)
+            }
+        }
+        let config = tiny_config(40);
+        let fail = Arc::new(AtomicBool::new(false));
+        let reader = InterruptedRead {
+            source: Cursor::new(random_gguf(&config, 9)),
+            fail: fail.clone(),
+        };
+        let weights = LlamaWeights::new(Gguf::new(reader).unwrap(), config.clone()).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let mut model =
+            CpuLlama::load_cached(weights, Some(1), &dir.path().join("weights.bin"), [7; 32])
+                .unwrap();
+        assert!(!model.weights.embed.quants.is_mapped());
+        assert_eq!(
+            model.forward(&[1, 7, 3], 0).unwrap(),
+            CpuLlama::load(random_weights(&config, 9), Some(1))
+                .unwrap()
+                .forward(&[1, 7, 3], 0)
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "failed stream leaves no partial cache or staging file"
+        );
     }
 }

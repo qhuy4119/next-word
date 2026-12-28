@@ -111,13 +111,14 @@ of preemption stalls. The default stays `min(available_parallelism, 8)`.
 | 1 | 146 | 161 MB | 155 MB |
 | 3 | 144–149 | 162 MB | 156 MB |
 
-Load is already ~145 ms with the GGUF in the OS page cache and happens off the typing path. A
-pre-split cache file mapped read-only would let processes share the ~140 MB of weights (projected,
-not measured: private memory would fall to the KV cache and pass buffers), but it needs a mapped
-storage path through the decoder (weights borrowed from the mapping instead of owned `Vec`s), a
-cache file with its own invalidation, and platform mapping code. With 2–4 sessions on a 64 GB
-machine that buys ~150–450 MB and no latency, so it was not implemented; it becomes worth doing
-for many concurrent sessions or small-memory machines.
+These are the original owned-loader measurements. The shared transformed-weight
+cache is now implemented in the common predictor used by the sidecar and native
+addon. Local Windows x64 measurements reduced private commit from ~155 MiB to
+~9 MiB per process; Linux x86_64 reduced combined PSS for three warm processes
+from 479.8 to 169.1 MiB. Working set/RSS alone still counts shared mapped pages.
+See [shared weight cache](shared-weight-cache.md) for format/publication safety,
+fallback behavior, cold-start allocator handling, platform gaps, and test evidence.
+No controlled latency improvement is claimed.
 
 ### Sibling batching (`SearchParams::sibling_batch`, default off)
 

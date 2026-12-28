@@ -1,3 +1,26 @@
+# Releasing next-word on GitHub
+
+Bump the Claude plugin, Pi package, four native packages, Rust workspace and lockfiles together.
+Push the candidate and wait for all six native-package jobs on the exact commit. The native
+matrix runs `scripts/build-native.mjs` to build both release binaries and probe the sidecar,
+then `scripts/assemble-platform.mjs` bundles them with notices. The package-set job checks both
+binaries in each platform archive. No npm publication is needed.
+
+From that same clean revision, download the successful run's artifact to a new folder and prepare
+the four platform downloads. Use a new output directory; existing files are never overwritten.
+
+```sh
+gh run download RUN_ID -n release-candidate -D artifacts/candidate
+node scripts/github-assets.mjs artifacts/candidate artifacts/github
+```
+
+Verify the checksums, smoke-test an extracted pair with disposable state, and create a GitHub
+release from that commit using the versioned release notes. Check that the published asset digests
+match. Never attach a model, cache, local settings or user state. Keep the previous binary paths
+until startup and memory have been verified. See [v0.2.0](release-v0.2.0.md) for rollback.
+
+---
+
 # Preparing v0.1.2 for publication
 
 > This is upstream pi-autocomplete's npm release checklist, kept for reference. next-word is not

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { basename, dirname, resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { npm } from "./npm.mjs";
 import { setTimeout } from "node:timers/promises";
@@ -40,7 +40,8 @@ export function releasePlan(parent, directory) {
     .map((name) => {
       const path = resolve(directory, name);
       const manifest = JSON.parse(
-        execFileSync("tar", ["-xOf", path, "package/package.json"], {
+        execFileSync("tar", ["-xOf", name, "package/package.json"], {
+          cwd: directory,
           encoding: "utf8",
         }),
       );
@@ -61,7 +62,7 @@ export function releasePlan(parent, directory) {
       `Missing or duplicate archive: ${name}@${version}`,
     );
     const { path, manifest } = matches[0];
-    const files = execFileSync("tar", ["-tzf", path], { encoding: "utf8" })
+    const files = execFileSync("tar", ["-tzf", basename(path)], { cwd: dirname(path), encoding: "utf8" })
       .trim()
       .split(/\r?\n/);
     assert.ok(
@@ -77,8 +78,9 @@ export function releasePlan(parent, directory) {
       ),
       `Private/generated data: ${name}`,
     );
+    let target;
     if (name !== parent.name) {
-      const target = Object.keys(platforms).find((target) =>
+      target = Object.keys(platforms).find((target) =>
         name.endsWith(`-${target}`),
       );
       assert.ok(target, `Unknown platform: ${name}`);
@@ -88,6 +90,8 @@ export function releasePlan(parent, directory) {
       if (os === "linux")
         assert.deepEqual(manifest.libc, ["glibc"], `Incorrect libc: ${name}`);
       assert.equal(manifest.main, "ghost-native.node");
+      const sidecar = os === "win32" ? "next-word-sidecar.exe" : "next-word-sidecar";
+      assert.ok(files.includes(`package/${sidecar}`), `Missing sidecar: ${name}`);
       assert.ok(
         files.includes("package/ghost-native.node"),
         `Missing native binary: ${name}`,
@@ -106,7 +110,7 @@ export function releasePlan(parent, directory) {
     const integrity =
       "sha512-" +
       createHash("sha512").update(readFileSync(path)).digest("base64");
-    return { name, version, path, integrity };
+    return { name, version, path, integrity, target };
   });
 }
 

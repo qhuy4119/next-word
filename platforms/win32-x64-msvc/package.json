@@ -1,11 +1,11 @@
 {
   "name": "@sheethappiness/pi-ghost-autocomplete-win32-x64-msvc",
-  "version": "0.1.2",
-  "description": "SmolLM2 CPU native predictor for Pi",
+  "version": "0.2.0",
+  "description": "next-word native binaries for Claude Code and Pi",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/softsock/pi-autocomplete.git"
+    "url": "https://github.com/qhuy4119/next-word.git"
   },
   "publishConfig": {
     "access": "public",
@@ -23,6 +23,7 @@
   },
   "files": [
     "ghost-native.node",
+    "next-word-sidecar.exe",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "licenses",

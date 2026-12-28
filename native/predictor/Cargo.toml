@@ -14,3 +14,8 @@ rayon.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Immutable transformed weights shared by sidecar/addon processes.
+memmap2 = "=0.9.9"
+bytemuck = "=1.24.0"
+blake3 = "=1.8.2"
+tempfile = "=3.23.0"

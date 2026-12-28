@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::gguf::{Gguf, Q8Blocks};
 
@@ -56,7 +56,7 @@ pub trait Decoder: Send {
 }
 
 /// Hyper-parameters read from `config.json`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LlamaConfig {
     /// Residual width.
     pub hidden_size: usize,
@@ -202,6 +202,7 @@ pub enum Proj {
 pub struct LlamaWeights<R> {
     file: Gguf<R>,
     config: LlamaConfig,
+    pub(super) cache: Option<super::weight_cache::Location>,
 }
 
 impl LlamaWeights<File> {
@@ -211,7 +212,15 @@ impl LlamaWeights<File> {
     /// Fails for unreadable or malformed files, non-llama exports, and
     /// configs the decoders cannot run.
     pub fn open(path: &Path, config: LlamaConfig) -> anyhow::Result<Self> {
-        Self::new(Gguf::open(path)?, config).with_context(|| format!("load {}", path.display()))
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let cache = serde_json::to_vec(&config)
+            .ok()
+            .and_then(|json| super::weight_cache::Location::identify(&mut file, path, &json).ok());
+        file.rewind()?;
+        let mut weights = Self::new(Gguf::new(file)?, config)
+            .with_context(|| format!("load {}", path.display()))?;
+        weights.cache = cache;
+        Ok(weights)
     }
 }
 
@@ -229,7 +238,11 @@ impl<R: Read + Seek> LlamaWeights<R> {
             "GGUF architecture {:?}, expected \"llama\"",
             file.architecture()
         );
-        Ok(Self { file, config })
+        Ok(Self {
+            file,
+            config,
+            cache: None,
+        })
     }
 
     /// Hyper-parameters the shapes are checked against.
@@ -419,7 +432,7 @@ pub(super) mod tests {
     /// Reproducible pseudo-random weights for `config`, as llama.cpp would
     /// export them: a GGUF with q/k rows permuted, 64-byte alignment, and
     /// metadata the reader skips.
-    pub fn random_weights(config: &LlamaConfig, seed: u64) -> LlamaWeights<Cursor<Vec<u8>>> {
+    pub fn random_gguf(config: &LlamaConfig, seed: u64) -> Vec<u8> {
         let c = config;
         let (h, inter, head_dim) = (c.hidden_size, c.intermediate_size, c.head_dim());
         let kv = c.num_key_value_heads * head_dim;
@@ -464,7 +477,15 @@ pub(super) mod tests {
             matrix(&format!("{p}.ffn_up.weight"), inter, h);
             matrix(&format!("{p}.ffn_down.weight"), h, inter);
         }
-        load(writer, config).expect("random weights")
+        writer.finish()
+    }
+
+    pub fn random_weights(config: &LlamaConfig, seed: u64) -> LlamaWeights<Cursor<Vec<u8>>> {
+        LlamaWeights::new(
+            Gguf::new(Cursor::new(random_gguf(config, seed))).unwrap(),
+            config.clone(),
+        )
+        .unwrap()
     }
 
     #[test]

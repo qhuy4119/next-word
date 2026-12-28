@@ -8,6 +8,7 @@ mod kernels;
 mod search;
 mod session;
 mod tokenizer;
+mod weight_cache;
 
 use std::{
     collections::{HashSet, VecDeque},

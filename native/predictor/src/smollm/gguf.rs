@@ -6,9 +6,7 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
-    path::Path,
 };
 
 use anyhow::{Context, bail, ensure};
@@ -104,17 +102,6 @@ pub struct Gguf<R> {
     data_len: u64,
     tensors: HashMap<String, TensorInfo>,
     architecture: Option<String>,
-}
-
-impl Gguf<File> {
-    /// Open and index `path`.
-    ///
-    /// # Errors
-    /// Fails for unreadable or malformed files.
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        Self::new(file).with_context(|| format!("read {}", path.display()))
-    }
 }
 
 impl<R: Read + Seek> Gguf<R> {

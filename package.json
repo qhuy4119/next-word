@@ -1,6 +1,6 @@
 {
   "name": "next-word",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Local, private ghost-text word completion for Claude Code and Pi, with a word n-gram first tier and a SmolLM2 fallback",
   "repository": {
     "type": "git",
@@ -47,10 +47,10 @@
     "@earendil-works/pi-tui": ">=1.3.0"
   },
   "optionalDependencies": {
-    "@sheethappiness/pi-ghost-autocomplete-darwin-arm64": "0.1.2",
-    "@sheethappiness/pi-ghost-autocomplete-linux-arm64-gnu": "0.1.2",
-    "@sheethappiness/pi-ghost-autocomplete-linux-x64-gnu": "0.1.2",
-    "@sheethappiness/pi-ghost-autocomplete-win32-x64-msvc": "0.1.2"
+    "@sheethappiness/pi-ghost-autocomplete-darwin-arm64": "0.2.0",
+    "@sheethappiness/pi-ghost-autocomplete-linux-arm64-gnu": "0.2.0",
+    "@sheethappiness/pi-ghost-autocomplete-linux-x64-gnu": "0.2.0",
+    "@sheethappiness/pi-ghost-autocomplete-win32-x64-msvc": "0.2.0"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.3.0",

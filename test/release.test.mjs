@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { npm } from "../scripts/npm.mjs";
@@ -78,12 +78,24 @@ test("release preflight requires every matching native archive before the parent
       },
       true,
     );
+    assert.throws(() => releasePlan(parent, artifacts), /sidecar/i);
+    writeFileSync(join(root, "native", "next-word-sidecar.exe"), "sidecar fixture");
+    pack(JSON.parse(readFileSync(join(root, "native", "package.json"), "utf8")), true);
     const plan = releasePlan(parent, artifacts);
     assert.deepEqual(
       plan.map((entry) => entry.name),
       ["@test/ghost-win32-x64-msvc", "@test/ghost"],
     );
     assert.match(plan[0].integrity, /^sha512-/);
+    const { githubAssets } = await import("../scripts/github-assets.mjs");
+    const output = join(root, "github");
+    githubAssets(parent, artifacts, output);
+    const filename = "next-word-1.2.3-win32-x64-msvc.tgz";
+    const { createHash } = await import("node:crypto");
+    const hash = createHash("sha256").update(readFileSync(plan[0].path)).digest("hex");
+    assert.deepEqual(readFileSync(join(output, filename)), readFileSync(plan[0].path));
+    assert.equal(readFileSync(join(output, "SHA256SUMS"), "utf8"), hash + "  " + filename + "\n");
+    assert.throws(() => githubAssets(parent, artifacts, output), /EEXIST/);
     pack({ ...parent, version: "1.2.2" });
     rmSync(join(artifacts, "test-ghost-1.2.3.tgz"));
     assert.throws(

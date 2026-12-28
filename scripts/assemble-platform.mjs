@@ -6,7 +6,7 @@ import {
   cpSync,
   existsSync,
 } from "node:fs";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import { npm } from "./npm.mjs";
 const targets = {
   "win32-x64-msvc": ["win32", "x64"],
@@ -21,13 +21,14 @@ const p = JSON.parse(readFileSync("package.json", "utf8"));
 const dir = resolve("platforms", target);
 mkdirSync(dir, { recursive: true });
 const [os, cpu] = targets[target];
+const sidecar = os === "win32" ? "next-word-sidecar.exe" : "next-word-sidecar";
 writeFileSync(
   join(dir, "package.json"),
   JSON.stringify(
     {
       name: `@sheethappiness/pi-ghost-autocomplete-${target}`,
       version: p.version,
-      description: "SmolLM2 CPU native predictor for Pi",
+      description: "next-word native binaries for Claude Code and Pi",
       license: "MIT",
       repository: p.repository,
       publishConfig: {
@@ -41,6 +42,7 @@ writeFileSync(
       engines: { node: ">=22.19.0" },
       files: [
         "ghost-native.node",
+        sidecar,
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "licenses",
@@ -52,6 +54,7 @@ writeFileSync(
   ) + "\n",
 );
 copyFileSync(binary, join(dir, "ghost-native.node"));
+copyFileSync(join(dirname(binary), sidecar), join(dir, sidecar));
 for (const name of ["LICENSE", "THIRD_PARTY_NOTICES.md"])
   copyFileSync(name, join(dir, name));
 cpSync("licenses", join(dir, "licenses"), { recursive: true });

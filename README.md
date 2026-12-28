@@ -72,10 +72,7 @@ npm ci --ignore-scripts
 node scripts/build-lexicon.mjs
 node scripts/build-lexicon.mjs --check   # fails if a committed copy is stale
 
-# Model tier for Claude Code: the stdio sidecar.
-cd native && cargo build --release -p next-word-sidecar && cd ..
-
-# Model tier for Pi: the napi addon, copied to artifacts/ghost-native.node.
+# Both native binaries: Claude sidecar and Pi addon in artifacts/.
 node scripts/build-native.mjs
 ```
 
@@ -100,8 +97,26 @@ is described in [`docs/releasing.md`](docs/releasing.md).
 
 ## Install
 
-Build the sidecar and the Pi addon (see Build), then copy them somewhere stable, for example
-`~/.next-word/bin/next-word-sidecar(.exe)` and `~/.next-word/bin/ghost-native.node`.
+Download the [latest GitHub release](https://github.com/qhuy4119/next-word/releases/latest) for
+Windows x64, Linux x64/ARM64 (glibc), or macOS ARM64, or build both binaries from source.
+Verify the archive against `SHA256SUMS` (`Get-FileHash -Algorithm SHA256` in PowerShell or
+`shasum -a 256` on Unix). Extract it into a new versioned directory. The binaries are in
+`package/`: `next-word-sidecar` (`.exe` on Windows) and `ghost-native.node`. On Unix,
+run `chmod +x package/next-word-sidecar` after extraction.
+
+**Upgrading to v0.2.0:** updating the extension alone does not replace native binaries.
+Run `claude plugin marketplace update next-word` then `claude plugin update next-word@next-word`,
+or `pi update git:github.com/qhuy4119/next-word`. Update the paths below and restart the hosts.
+Keep old binaries for rollback. If upgrading from an older Pi lock implementation, follow
+[the restart instructions](#upgrading-model-lock-recovery) first.
+
+Use the same trusted model folder for both hosts to share the read-only cache. Each window
+keeps its own inference state. In x64 tests Windows private memory fell from ~155 to ~9 MiB
+per engine, and Linux combined proportional memory for three engines fell from ~480 to ~169 MiB.
+The cache needs 146.42 MiB per model/config version plus temporary staging space. Each open
+scans ~285 MiB for integrity. Never modify a live cache. If the directory is not writable and
+there is no valid cache, the model still runs with private weights. See
+[benchmarks and cleanup](docs/bench/shared-weight-cache.md).
 
 **Claude Code**:
 

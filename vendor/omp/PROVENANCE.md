@@ -11,3 +11,5 @@ MIT license retained in licenses/OMP-MIT.txt.
 
 - crates/pi-predict/src/lib.rs: Query/Suggestion/Config/Predictor retained; Method/apple/ngram removed, open is Smol-only.
 - src/prose.rs and smollm/{config,cpu,gguf,mod,search,session,tokenizer}.rs + preamble.txt copied. Metal loading/Device KV variant removed; CPU on every platform. Original unit tests retained; upstream benchmark documentation removed.
+
+- Local shared-weight-cache change: `smollm/{config,cpu,gguf}.rs` now select a validated, content-addressed read-only transformed-weight mapping with the original owned loader as fallback. New `smollm/weight_cache.rs` implements immutable storage and atomic publication; existing CPU kernels and decoder/session semantics are unchanged. See `docs/bench/shared-weight-cache.md`.

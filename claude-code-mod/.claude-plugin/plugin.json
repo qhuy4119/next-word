@@ -1,6 +1,6 @@
 {
   "name": "next-word",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local ghost-text word completion in the prompt box, from a private on-device model",
   "author": {
     "name": "Huy Nguyen"
